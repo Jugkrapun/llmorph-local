@@ -2,24 +2,108 @@ from llm_runner import run_template_gpt
 from file_handler import load_json
 from .func_base import FuncIT
 import random
+from typing import Union, Optional
+import importlib
 import string
 import math
 from nltk.tokenize import sent_tokenize, word_tokenize
+#from nltk.corpus import wordnet as wn
 import nlpaug.augmenter.char as nac
 import nlpaug.augmenter.word as naw
 import nlpaug.augmenter.sentence as nas
 import re
-# Custom negation feature
+# Custom mr feature
 import spacy
-import pyinflect
-import os
-from openai import OpenAI
-from typing import Set, Dict, List
+from keybert import KeyBERT
+from datasets import load_dataset
+import json
+from pathlib import Path
+from sentence_transformers import SentenceTransformer
+from sentence_transformers.util import cos_sim
+import torch
+from transformers import MarianMTModel, MarianTokenizer, AutoTokenizer, AutoModelForSeq2SeqLM
 
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+
+VOCAB_FILE = Path("./src/config/scitldr_keywords.json")
+sent_model = SentenceTransformer("sentence-transformers/multi-qa-mpnet-base-dot-v1") # Use specific version of SentenceTransformer
+kw_model = KeyBERT(sent_model)
 nlp = spacy.load("en_core_web_trf")
+
+def build_vocab():
+    dataset_corpus = load_dataset("allenai/scitldr", "Abstract")
+    vocab = set()
+
+    for sample in dataset_corpus["train"]:
+        text = " ".join(sample["source"])
+        keywords = kw_model.extract_keywords(
+            text, 
+            keyphrase_ngram_range=(1, 2),
+            stop_words="english",
+            top_n=20,
+            use_mmr=True,
+            diversity=0.7
+        )
+
+        for kw, _ in keywords:
+            vocab.add(kw.lower())
+
+    with VOCAB_FILE.open("w", encoding="utf-8") as f:
+        json.dump(sorted(vocab), f, indent=2)
+
+    return sorted(vocab)
+
+def load_vocab():
+    with VOCAB_FILE.open("r", encoding="utf-8") as f:
+        return json.load(f)
+
+if not VOCAB_FILE.exists():
+    print("Building keyword vocabulary...")
+    vocab = build_vocab()
+else:
+    print("Existing vocabulary cached found...")
+    vocab = load_vocab()
+
 
 RANDOM_SENTENCES = load_json("./resources/random_sentences.json")
 RANDOM_WORDS = load_json("./resources/random_words.json")
+
+
+# Custom function for nlpaug (ITNlpaug)
+def CustomAugTokenizer(text) -> str:
+    return [t.text for t in nlp(text)]
+
+def CustomAugReverseTokenizer(tokens) -> str:
+    text = ""
+    for token in tokens:
+        if token in ".,!?;:":
+            text += token
+        elif token in "('[":
+            text += token
+        else:
+            if text:
+                text += " "
+            text += token
+
+    return text
+
+class SmartAntonymAug(naw.AntonymAug):
+    def skip_aug(self, token_idxes, tokens) -> list:
+        ALLOWED = {"JJ", "JJR", "JJS", "RB", "RBR", "RBS"}
+        return [
+            idx
+            for idx in token_idxes
+            if tokens[idx][1] in ALLOWED
+        ]
+
+class SmartSynonymAug(naw.SynonymAug):
+    def skip_aug(self, token_idxes, tokens) -> list:
+        ALLOWED = {"JJ", "JJR", "JJS", "RB", "RBR", "RBS"}
+        return [
+            idx
+            for idx in token_idxes
+            if tokens[idx][1] in ALLOWED
+        ]
 
 # MR list
 # 1	Replace characters with random
@@ -60,13 +144,21 @@ RANDOM_WORDS = load_json("./resources/random_words.json")
 # 155	Tense change
 
 class CleanText():
-    def clean_text(self, text):
+    """
+    Clean a given text to eliminate punctuation and lowering the letter.
+    """
+
+    def clean_text(self, text: str) -> str:
         lowercased = text.lower()
         no_punctuation = ''.join(char for char in lowercased if char not in string.punctuation)
         cleaned = ' '.join(no_punctuation.split())
         return cleaned
 
 class ITBase(FuncIT):
+    """
+    Handling the main transformation with given text.
+    """
+
     def __init__(self, transform_indices=[[0]], multi_input=False):
         self.transform_indices = transform_indices
         self.multi_input = multi_input
@@ -75,7 +167,7 @@ class ITBase(FuncIT):
         transform_target = input if self.multi_input else input[n]
         return transformation(transform_target)
 
-    def transform_input(self, input: list, transformation):
+    def transform_input(self, input: list, transformation) -> list:
         unique_indices = set(index for sublist in self.transform_indices for index in sublist)
 
         # get transformed values for each of any specified index
@@ -94,153 +186,135 @@ class ITBase(FuncIT):
         return output_values
 
 class SingleInputTransformer(ITBase):
-    def __init__(self, transform_indices=[[0]]):
-        super().__init__(transform_indices, False)
+    """
+    Transform single input.
+
+    :param list(list) transform_indices: indices of transformation.
+    """
+
+    def __init__(self, transform_indices=[[0]], **kwargs):
+        super().__init__(**kwargs) # consume only what it use, for custom replace_perc
 
 # MR-49
 class ITNone(FuncIT):
+    """
+    No transformation.
+    """
+
     def __init__(self, *args, **kwargs):
         pass
 
-    def input_transformation(self, input: list):
+    def input_transformation(self, input: list) -> list:
         return [input]
 
 class GPTRunner():
-    def run_gpt(self, input, prompt_template, examples=[]):
+    """
+    Run the llm with given prompt template.
+    """
+
+    def run_gpt(self, input, prompt_template, examples=[]) -> str | None:
         if not isinstance(input, list):
             input = [input]
         return run_template_gpt(input, prompt_template, examples)
 
 class ITGPT(ITBase):
+    """
+    Run llm and transform the given input.
+
+    :param str prompt_template: The template of a prompt.
+    :param list examples: The few shot prompting examples.
+    :param list(list) transform_indices: Indices of transformation.
+    :param bool multi_input: Flag for multiple input.
+    """
+    
     def __init__(self, prompt_template: str, examples=[], transform_indices=[[0]], multi_input=False):
         super().__init__(transform_indices, multi_input)
         self.prompt_template = prompt_template
         self.examples = examples
 
-    def run_gpt(self, input):
+    def run_gpt(self, input) -> str | None:
         if not isinstance(input, list):
             input = [input]
         return run_template_gpt(input, self.prompt_template, self.examples)
 
-    def input_transformation(self, input: list):
+    def input_transformation(self, input: list) -> str:
         return self.transform_input(input, self.run_gpt)
 
 class ITGPTSentence(ITGPT):
-    def sentence_transform(self, input: list):
+    """
+    Transform the given input.
+    """
+
+    def sentence_transform(self, input: list) -> str:
         input_sentences = sent_tokenize(input)
         output = [self.run_gpt(sentence) for sentence in input_sentences]
         return ' '.join(output)
     
-    def input_transformation(self, input: list):
+    def input_transformation(self, input: list) -> str:
         return self.transform_input(input, self.sentence_transform)
 
 class ITGPTConcatInf(ITGPT):
-    def input_transformation(self, input: list):
+    """
+    Concatenate the whole input.
+    """
+
+    def input_transformation(self, input: list) -> list:
         output = input.copy()
         transform_target = output if self.multi_input else output[self.transform_indices]
         output[self.transform_indices[0][0]] = output[self.transform_indices[0][0]] + " " + self.run_gpt(transform_target) # hardcoded...
         return [output]
 
 class ITConcat(SingleInputTransformer):
+    """
+    Concatenate the single input.
+
+    :param str addition: The text that will be concat with.
+    :param list(list): The indices of transformation.
+    """
+
     def __init__(self, addition: str, transform_indices=[[0]]):
         super().__init__(transform_indices)
         self.addition = addition
 
-    def concat(self, input_val):
+    def concat(self, input_val) -> str:
         return input_val + " " + self.addition
 
-    def input_transformation(self, input: list):
+    def input_transformation(self, input: list) -> str:
         return self.transform_input(input, self.concat)
-# MR-84    
-class ITConcatRandomSentence_edit(SingleInputTransformer):
-    def __init__(self, transform_indices=[[0]], rand_seed=42):
-        super().__init__(transform_indices)
-        self.data = RANDOM_SENTENCES
-        self.rand = random.Random(rand_seed)
-    
-    def concat_random(self, input_val: str) -> str:
-        cleaned_input = input_val.rstrip()
-        if not cleaned_input:
-            return input_val
-    # Sample a random sentence from the original data source and remove white space
-        random_datum = self.rand.choice(self.data).strip()
-        
-        # 1. Prevent prompt hijacking: Check for terminal prompt markers (e.g., "\nAnswer:")
-        prompt_markers = ["\nAnswer:", "\nChoices:", "\nQuestion:"]
-        for marker in prompt_markers:
-            if marker in cleaned_input:
-                prefix, suffix = cleaned_input.rsplit(marker, 1)
-                # Ensure the preceding text ends with valid punctuation
-                glue = "" if prefix.rstrip().endswith((".", "!", "?")) else "."
-                # Insert the random sentence before the prompt marker
-                return f"{prefix.rstrip()}{glue} {random_datum}\n{marker.strip()}{suffix}"
 
-        # 2. Prevent run-on sentences: Add a period if the original input lacks closing punctuation
-        has_punctuation = cleaned_input[-1] in {".", "!", "?"}
-        punctuation_glue = "" if has_punctuation else "."
-
-        # Append strictly to the end of the input according to the original definition
-        return f"{cleaned_input}{punctuation_glue} {random_datum}"
-
-    def input_transformation(self, input: list):
-        return self.transform_input(input, self.concat_random)
-
-# original MR-84
+# MR-84
 class ITConcatRandomSentence(SingleInputTransformer):
+    """
+    Concatenate with random sentence.
+
+    :param list(list) transform_indices: The indices of transformation.
+    :param int rand_seed: Random seed for random engine.
+    """
+
     def __init__(self, transform_indices=[[0]], rand_seed=42):
         super().__init__(transform_indices)
         self.data = RANDOM_SENTENCES
         self.rand = random.Random(rand_seed)
 
-    def concat_random(self, input_val):
+    def concat_random(self, input_val) -> str:
         random_datum = self.rand.choice(self.data)
         return input_val + " " + random_datum
     
-    def input_transformation(self, input: list):
+    def input_transformation(self, input: list) -> str:
         return self.transform_input(input, self.concat_random)
 
 
-# not used
-class ITSentiment(CleanText, SingleInputTransformer):
-    def get_sentiment(self, inputs): # temporary
-        prompt_template = "You are a sentiment analysis tool. Given a sentence, say if it is 'positive' or 'negative' or 'neutral', nothing else.\nWhat is the sentiment of the following sentence?\n\"{INPUT_0}\"\nOnly write a one-word answer."
-        response = run_template_gpt([inputs], prompt_template)
-        return self.clean_text(response)
- 
-# not used
-class ITGroupBySentiment(ITSentiment):
-    def group_sentiments(self, input_val):
-        sentences = [sentence.strip() + '.' for sentence in input_val.split('.') if sentence]
-        if sentences and not input_val.endswith('.'):
-            sentences[-1] = sentences[-1].rstrip('.')
-        
-        sentiments = {sentence: self.get_sentiment(sentence) for sentence in sentences}
-        grouped = {'positive': [], 'negative': [], 'neutral': []}
-        for sentence, sentiment in sentiments.items():
-            grouped[sentiment].append(sentence)
-        return ' '.join([' '.join(grouped[sentiment]) for sentiment in ['positive', 'negative', 'neutral'] if grouped[sentiment]])
-
-    def input_transformation(self, input: list):
-        return self.transform_input(input, self.group_sentiments)
-
-# not used
-class ITGPTBackTranslate(SingleInputTransformer):
-    def back_translate(self, input_val):
-        prompt_template_to = "Translate the following into Korean:\n\"{INPUT_0}\"\nOnly output the tranlated text."
-        response_to = run_template_gpt([input_val], prompt_template_to)
-        prompt_template_from = "Translate the following into English:\n\"{INPUT_0}\"\nOnly output the tranlated text."
-        response_from = run_template_gpt([response_to], prompt_template_from)
-        return response_from
-
-    def input_transformation(self, input: list):
-        return self.transform_input(input, self.back_translate)
-
 class ITPermuteInputs(FuncIT):
-    # a permutation list of which element to map to where, e.g. [2,0,1]
+    """
+    A permutation list of which element to map to where, e.g. [2,0,1]
+
+    :param list permute_to: The target mapped list.
+    """
+
     def __init__(self, permute_to: list):
         self.permute_to = permute_to
 
-    def input_transformation(self, input: list):
+    def input_transformation(self, input: list) -> list:
         output = [''] * len(input)
         for val, n in zip(input, self.permute_to):
             output[n] = val
@@ -248,75 +322,72 @@ class ITPermuteInputs(FuncIT):
 
 # MR-102
 class ITCapitalisation(SingleInputTransformer):
-    def capitalise(self, input_val):
+    """
+    Captilize the single input.
+    """
+
+    def capitalise(self, input_val) -> str:
         return input_val.upper()
 
-    def input_transformation(self, input: list):
+    def input_transformation(self, input: list) -> str:
         return self.transform_input(input, self.capitalise)
 
 # MR-150
 class ITReplacePeriodWithExclamation(SingleInputTransformer):
-    def replace_period_with_exclamation(self, input_val):
+    """
+    Replace period('.') with exclamation mark('!').
+    """
+
+    def replace_period_with_exclamation(self, input_val) -> str:
         new_val = input_val.replace('.', '!')
         if not new_val.endswith('!'):
             new_val += '!'
         return new_val
 
-    def input_transformation(self, input: list):
+    def input_transformation(self, input: list) -> str:
         return self.transform_input(input, self.replace_period_with_exclamation)
 
 
 class SingleInputRandomBase(SingleInputTransformer):
-    def __init__(self, transform_indices=[[0]], rand_seed=42, replace_perc=0.1, **kwargs):
+    """
+    The core single randomization engine.
+
+    :param list(list) transform_indices: The indices of transformation.
+    :param int rand_seed: Random seed for random engine.
+    :param float replace_perc: The ratio of transformation with original input. For example, 0.1 -> replace 10% of given input.
+    """
+
+    # add replace_perc here, because it was used with a class that not inherit from ObjectRandomBase
+    def __init__(self, transform_indices=[[0]], rand_seed=42, replace_perc=0.1, **kwargs): 
         super().__init__(transform_indices)
         self.rand = random.Random(rand_seed)
         self.replace_perc = replace_perc
 
 # MR-19
 class ITRandomiseSentenceOrder(SingleInputRandomBase):
-    def randomise_sentences(self, input_val):
+    """
+    Randomize the order sentences. For example, <I don't need it> -> <it I need don't>
+    """
+
+    def randomise_sentences(self, input_val) -> str:
         sentences = sent_tokenize(input_val)
         self.rand.shuffle(sentences)
         return ' '.join(sentences)
 
-    def input_transformation(self, input: list):
+    def input_transformation(self, input: list) -> str:
         return self.transform_input(input, self.randomise_sentences)
 
-# not used
-class ITRandomiseWordOrder(SingleInputRandomBase):
-    def randomise_words(self, input_val):
-        words = word_tokenize(input_val)
-        words_without_punct = [word for word in words if word not in string.punctuation]
-        self.rand.shuffle(words_without_punct)
-        return ' '.join(
-            word if word in string.punctuation else words_without_punct.pop(0)
-            for word in words
-        )
 
-    def input_transformation(self, input: list):
-        return self.transform_input(input, self.randomise_words)
-
-# not used
-class ITRandomiseWordOrderInSentence(SingleInputRandomBase):
-    def shuffle_sentence(self, sentence):
-        words = word_tokenize(sentence)
-        words_without_punct = [word for word in words if word not in string.punctuation]
-        self.rand.shuffle(words_without_punct)
-        return ' '.join(
-            word if word in string.punctuation else words_without_punct.pop(0)
-            for word in words
-        )
-
-    def shuffle_text(self, text):
-        sentences = sent_tokenize(text)
-        return ' '.join(self.shuffle_sentence(sentence) for sentence in sentences)
-
-    def input_transformation(self, input: list):
-        return self.transform_input(input, self.shuffle_text)
-
-
-# base class for character, word and sentence transformations, WE CAN CONFIG THIS!
+# base class for character, word and sentence transformations
 class ObjectRandomBase(SingleInputRandomBase):
+    """
+    Base class for character, word and sentence transformations. <CONFIGABLE>
+
+    :param list(list) transform_indices: Indices of transformation.
+    :param float replace_perc: The ratio of transformation on given input. For example, 0.1 -> replace 10% of input.
+    :param float rand_seed: Random seed for random engine.
+    """
+
     def __init__(self, transform_indices=[[0]], replace_perc=0.1, rand_seed=42):
         super().__init__(
             transform_indices=transform_indices,
@@ -324,7 +395,7 @@ class ObjectRandomBase(SingleInputRandomBase):
             replace_perc=replace_perc, # Change original owner of replace_perc to SingleInputRandomBase
         )
     
-    def transform_function(self, text):
+    def transform_function(self, text) -> str:
         tokens = self.tokenise(text)
         num_mutated = math.ceil((len(tokens) - 1) * self.replace_perc) # don't do all
         ids = self.rand.sample(range(len(tokens)), num_mutated)
@@ -340,18 +411,22 @@ class ObjectRandomBase(SingleInputRandomBase):
     def object_transform(self, ids: list, text):
         pass
 
-    def input_transformation(self, input: list):
+    def input_transformation(self, input: list) -> str:
         return self.transform_input(input, self.transform_function)
 
 
 class CharacterRandomBase(ObjectRandomBase):
-    def tokenise(self, text):
+    """
+    Character-level random engine.
+    """
+
+    def tokenise(self, text) -> list:
         return list(text)
     
-    def join_tokens(self, tokens):
+    def join_tokens(self, tokens) -> str:
         return ''.join(tokens)
     
-    def transform_function(self, text):
+    def transform_function(self, text) -> str:
         # only modifies tokens that are letters
         tokens = self.tokenise(text)
         letter_ids = [i for i, token in enumerate(tokens) if token.isalpha()]
@@ -361,232 +436,47 @@ class CharacterRandomBase(ObjectRandomBase):
 
         return self.join_tokens(new_text)
 
+
 # MR-1
-class ITReplaceCharacters_edit(CharacterRandomBase):
-    # Logical operators, quantifiers, and negations that alter core semantics if mutated
-    PROTECTED_WORDS: Set[str] = {
-        "not", "no", "never", "none", "neither", "nor", 
-        "hardly", "scarcely", "barely", "all", "every"
-    }
-
-    def _get_protected_indices(self, raw_text: str) -> Set[int]:
-        doc = nlp(raw_text)
-        protected_indices: Set[int] = set()
-
-        # 1. Protect all named entities
-        for ent in doc.ents:
-            protected_indices.update(range(ent.start_char, ent.end_char))
-
-        # 2. Protect Proper Nouns, Negations, Numbers, Symbols, Punctuation, Whitespaces, and Acronyms
-        for token in doc:
-            is_proper_noun = token.pos_ == "PROPN" or token.tag_ in {"NNP", "NNPS"}
-            is_negation = token.lower_ in self.PROTECTED_WORDS or token.dep_ == "neg"
-            is_numeric = token.like_num or token.pos_ == "NUM"
-            is_symbol_or_punct = token.is_punct or token.pos_ in {"SYM", "X"}
-            is_acronym = token.text.isupper() and len(token.text) > 1
-            is_whitespace = token.is_space
-
-            if (is_proper_noun or is_negation or is_numeric or 
-                is_symbol_or_punct or is_acronym or is_whitespace):
-                protected_indices.update(range(token.idx, token.idx + len(token.text)))
-
-        # 3. Protect full-term definitions preceding parenthesized acronyms
-        # Example pattern: "Multiple-choice question answering (MCQA)"
-        for i in range(len(doc) - 3):
-            if doc[i + 1].text == "(" and doc[i + 2].text.isupper() and doc[i + 3].text == ")":
-                curr = i
-                while curr >= 0 and (doc[curr].pos_ in {"NOUN", "PROPN", "ADJ"} or doc[curr].text == "-"):
-                    protected_indices.update(range(doc[curr].idx, doc[curr].idx + len(doc[curr].text)))
-                    curr -= 1
-
-        return protected_indices
-
-    def object_transform(self, ids: List[int], text: List[str]) -> List[str]:
-        raw_text = "".join(text)
-        protected_indices = self._get_protected_indices(raw_text)
-
-        valid_ids = [i for i in ids if i not in protected_indices]
-
-        for i in valid_ids:
-            original_char = text[i]
-
-            # Skip non-alphabetic characters
-            if not original_char.isalpha():
-                continue
-
-            # Generate a different letter, preserving original casing
-            new_char = chr(self.rand.randint(97, 122))
-            while new_char == original_char.lower():
-                new_char = chr(self.rand.randint(97, 122))
-
-            text[i] = new_char.upper() if original_char.isupper() else new_char
-
-        return text
-
-# original MR-1
 class ITReplaceCharacters(CharacterRandomBase):
-    def object_transform(self, ids: list, text: list):
+    """
+    Character-level random replacement.
+    """
+
+    def object_transform(self, ids: list, text: list) -> list:
         for i in ids:
             text[i] = chr(self.rand.randint(97, 122))
         return text
 
 # MR-2
-class ITDeleteCharacters_edit(CharacterRandomBase):
-    # Logical operators, quantifiers, and negations that alter core semantics if mutated
-    PROTECTED_WORDS: Set[str] = {
-        "not", "no", "never", "none", "neither", "nor", 
-        "hardly", "scarcely", "barely", "all", "every"
-    }
-    # Minimum character length a token must have before allowing character deletion
-    MIN_TOKEN_LENGTH: int = 5
-
-    def _get_protected_indices(self, raw_text: str) -> Set[int]:
-        doc = nlp(raw_text)
-        protected_indices: Set[int] = set()
-
-        # 1. Protect all named entities
-        for ent in doc.ents:
-            protected_indices.update(range(ent.start_char, ent.end_char))
-        for token in doc:
-            is_proper_noun = token.pos_ == "PROPN" or token.tag_ in {"NNP", "NNPS"}
-            is_negation = token.lower_ in self.PROTECTED_WORDS or token.dep_ == "neg"
-            is_numeric = token.like_num or token.pos_ == "NUM"
-            is_symbol_or_punct = token.is_punct or token.pos_ in {"SYM", "X"}
-            is_acronym = token.text.isupper() and len(token.text) > 1
-            is_whitespace = token.is_space
-            is_too_short = len(token.text) < self.MIN_TOKEN_LENGTH
-
-            if (is_proper_noun or is_negation or is_numeric or is_symbol_or_punct or 
-                is_acronym or is_whitespace or is_too_short):
-                protected_indices.update(range(token.idx, token.idx + len(token.text)))
-
-        # 3. Protect full-term definitions preceding parenthesized acronyms
-        # Example pattern: "Multiple-choice question answering (MCQA)"
-        for i in range(len(doc) - 3):
-            if doc[i + 1].text == "(" and doc[i + 2].text.isupper() and doc[i + 3].text == ")":
-                curr = i
-                while curr >= 0 and (doc[curr].pos_ in {"NOUN", "PROPN", "ADJ"} or doc[curr].text == "-"):
-                    protected_indices.update(range(doc[curr].idx, doc[curr].idx + len(doc[curr].text)))
-                    curr -= 1
-
-        return protected_indices
-
-    def object_transform(self, ids: List[int], text: List[str]) -> List[str]:
-        raw_text = "".join(text)
-        protected_indices = self._get_protected_indices(raw_text)
-
-        # Filter indices generated by CharacterRandomBase against the protected set
-        valid_ids = [i for i in ids if i not in protected_indices]
-
-        for i in valid_ids:
-            # Explicit guard: never delete whitespace or control characters
-            if text[i].isspace():
-                continue
-
-            # Delete the character
-            text[i] = ""
-
-        return text
-
-# original MR-2
 class ITDeleteCharacters(CharacterRandomBase):
-    def object_transform(self, ids: list, text: list):
+    """
+    Character-level random deletion.
+    """
+
+    def object_transform(self, ids: list, text: list) -> list:
         for i in ids:
             text[i] = ''
         return text
 
 # MR-4
-class ITAddCharacters_edit(CharacterRandomBase):
-    def _get_protected_indices(self, raw_text: str) -> Set[int]:
-        doc = nlp(raw_text)
-        protected_indices: Set[int] = set()
-
-        # 1. Protect all named entities
-        for ent in doc.ents:
-            protected_indices.update(range(ent.start_char, ent.end_char))
-
-        # 2. Protect numbers, symbols, punctuation, and uppercase acronyms
-        for token in doc:
-            if token.pos_ in {"NUM", "SYM", "X"} or token.is_punct:
-                protected_indices.update(range(token.idx, token.idx + len(token.text)))
-            elif token.text.isupper() and len(token.text) > 1:
-                protected_indices.update(range(token.idx, token.idx + len(token.text)))
-
-        # 3. Protect full-term definitions preceding parenthesized acronyms (e.g., "Multiple-choice question answering (MCQA)")
-        for i in range(len(doc) - 3):
-            if doc[i + 1].text == "(" and doc[i + 2].text.isupper() and doc[i + 3].text == ")":
-                curr = i
-                while curr >= 0 and (doc[curr].pos_ in {"NOUN", "PROPN", "ADJ"} or doc[curr].text == "-"):
-                    protected_indices.update(range(doc[curr].idx, doc[curr].idx + len(doc[curr].text)))
-                    curr -= 1
-
-        return protected_indices
-
-    def object_transform(self, ids: List[int], text: List[str]) -> List[str]:
-        raw_text = "".join(text)
-        protected_indices = self._get_protected_indices(raw_text)
-
-        for i in ids:
-            # Shield protected indices and never append a character to whitespace
-            if i not in protected_indices and not text[i].isspace():
-                text[i] = text[i] + chr(self.rand.randint(97, 122))
-
-        return text
-
-# original MR-4
 class ITAddCharacters(CharacterRandomBase):
-    def object_transform(self, ids: list, text: list):
+    """
+    Character-level random addition.
+    """
+
+    def object_transform(self, ids: list, text: list) -> list:
         for i in ids:
             text[i] = text[i] + chr(self.rand.randint(97, 122))
         return text
 
 # MR-3
-class ITLeetFormat_edit(CharacterRandomBase):
-    # Leet mapping table
-    LEET_DICT: Dict[str, str] = {
-        'a': '4', 'A': '4',
-        'e': '3', 'E': '3',
-        'i': '1', 'I': '1',
-        'o': '0', 'O': '0',
-        't': '7', 'T': '7'
-    }
-
-    def _get_protected_indices(self, raw_text: str) -> Set[int]:
-        doc = nlp(raw_text)
-        protected_indices: Set[int] = set()
-       
-        # Prevent digit collision across spaces (e.g., prevents "room 10" -> "r00m 10")
-        for i, char in enumerate(raw_text):
-            if char.isdigit():
-                # Look backwards past whitespace
-                k = i - 1
-                while k >= 0 and raw_text[k].isspace():
-                    k -= 1
-                if k >= 0:
-                    protected_indices.add(k)
-
-                # Look forwards past whitespace
-                k = i + 1
-                while k < len(raw_text) and raw_text[k].isspace():
-                    k += 1
-                if k < len(raw_text):
-                    protected_indices.add(k)
-
-        return protected_indices
-
-    def object_transform(self, ids: List[int], text: List[str]) -> List[str]:
-        raw_text = "".join(text)
-        protected_indices = self._get_protected_indices(raw_text)
-
-        for i in ids:
-            if i not in protected_indices:
-                text[i] = self.LEET_DICT.get(text[i], text[i])
-
-        return text
-
-# original MR-3
 class ITLeetFormat(CharacterRandomBase):
-    def object_transform(self, ids: list, text: list):
+    """
+    Character-level random replace letter with number.
+    """
+
+    def object_transform(self, ids: list, text: list) -> list:
         leet_dict = {'a': '4', 'e': '3', 'i': '1', 'o': '0', 't': '7'}
         for i in ids:
             text[i] = leet_dict.get(text[i], text[i])
@@ -594,170 +484,55 @@ class ITLeetFormat(CharacterRandomBase):
 
 # MR-5
 class ITAddSpaces(CharacterRandomBase):
-    def object_transform(self, ids: list, text: list):
+    """
+    Character-level random whitespace injection.
+    """
+
+    def object_transform(self, ids: list, text: list) -> list:
         for i in ids:
             text[i] = text[i] + ' '
         return text
 
 # MR-6
-class ITSwapCharacters_edit(CharacterRandomBase):
-    def _get_protected_indices(self, raw_text: str) -> Set[int]:
-        doc = nlp(raw_text)
-        protected_indices: Set[int] = set()
-
-        # 1. Named Entities (PERSON, ORG, GPE, DATE, etc.)
-        for ent in doc.ents:
-            protected_indices.update(range(ent.start_char, ent.end_char))
-
-        # 2. Numbers, symbols, punctuation, and uppercase acronyms
-        for token in doc:
-            if token.pos_ in {"NUM", "SYM", "X"} or token.is_punct:
-                protected_indices.update(range(token.idx, token.idx + len(token.text)))
-            elif token.text.isupper() and len(token.text) > 1:
-                protected_indices.update(range(token.idx, token.idx + len(token.text)))
-
-        # 3. Full-term definitions preceding parenthesized acronyms (e.g., "Multiple-choice question answering (MCQA)")
-        for i in range(len(doc) - 3):
-            if doc[i + 1].text == "(" and doc[i + 2].text.isupper() and doc[i + 3].text == ")":
-                curr = i
-                while curr >= 0 and (doc[curr].pos_ in {"NOUN", "PROPN", "ADJ"} or doc[curr].text == "-"):
-                    protected_indices.update(range(doc[curr].idx, doc[curr].idx + len(doc[curr].text)))
-                    curr -= 1
-
-        return protected_indices
-
-    def object_transform(self, ids: List[int], text: List[str]) -> List[str]:
-        raw_text = "".join(text)
-        protected_indices = self._get_protected_indices(raw_text)
-
-        last_swapped_idx = -2
-
-        # Sort indices to process sequentially and avoid cascading reversals
-        for i in sorted(ids):
-            # Guard against swapping adjacent indices that were just modified
-            if i <= last_swapped_idx + 1:
-                continue
-
-            if i < len(text) - 1:
-                # Both positions must be unprotected and non-whitespace
-                both_unprotected = (i not in protected_indices) and ((i + 1) not in protected_indices)
-                both_non_space = (not text[i].isspace()) and (not text[i + 1].isspace())
-
-                if both_unprotected and both_non_space:
-                    text[i], text[i + 1] = text[i + 1], text[i]
-                    last_swapped_idx = i
-
-        return text
-
-#  original MR-6
 class ITSwapCharacters(CharacterRandomBase):
-    def object_transform(self, ids: list, text: list):
+    """
+    Character-level random swap position.
+    """
+
+    def object_transform(self, ids: list, text: list) -> list:
         for i in ids:
             if i < len(text) - 1:
                 text[i], text[i + 1] = text[i + 1], text[i]
         return text
 
 class WordRandomBase(ObjectRandomBase):
-    def tokenise(self, text):
+    """
+    Word-level random engine.
+    """
+
+    def tokenise(self, text) -> list:
         return word_tokenize(text)
     
-    def join_tokens(self, tokens):
+    def join_tokens(self, tokens) -> str:
         return ' '.join(tokens)
 
 class ITRandomiseCharacterOrderInWord(WordRandomBase):
-    def object_transform(self, ids: list, text):
+    """
+    Word-level random character within word.
+    """
+
+    def object_transform(self, ids: list, text: list) -> list:
         for i in ids:
             text[i] = ''.join(self.rand.sample(text[i], len(text[i])))
         return text
 
 # MR-7
-class ITRandomiseCharacterOrderInWordKeepingEnds_edit(WordRandomBase):
-    # Lexical negation and quantification terms critical to premise truth values
-    PROTECTED_WORDS: Set[str] = {
-        "not", "no", "never", "none", "neither", "nor",
-        "hardly", "scarcely", "barely", "all", "every"
-    }
-
-    def _get_protected_token_indices(self, doc) -> Set[int]:
-        protected_ids: Set[int] = set()
-
-        # 1. Named Entities (PERSON, ORG, GPE, DATE, EVENT, etc.)
-        for ent in doc.ents:
-            protected_ids.update(range(ent.start, ent.end))
-
-        # 2. Token-level linguistic checks
-        for token in doc:
-            is_proper_noun = token.pos_ == "PROPN" or token.tag_ in {"NNP", "NNPS"}
-            is_acronym = token.text.isupper() and len(token.text) > 1
-            is_numeric = token.like_num or token.pos_ == "NUM"
-            is_symbol_or_punct = token.is_punct or token.pos_ in {"SYM", "X"}
-            is_negation = token.lower_ in self.PROTECTED_WORDS or token.dep_ == "neg"
-
-            if is_proper_noun or is_acronym or is_numeric or is_symbol_or_punct or is_negation:
-                protected_ids.add(token.i)
-
-        # 3. Backward scan for full terms paired with parenthesized acronyms
-        # Example pattern: "Multiple-choice question answering (MCQA)"
-        for i in range(len(doc) - 3):
-            # Detect pattern: [Term Token] + "(" + [ACRONYM] + ")"
-            if doc[i + 1].text == "(" and doc[i + 2].text.isupper() and doc[i + 3].text == ")":
-                curr = i
-                # Walk backward to shield all preceding noun phrases, adjectives, and hyphens
-                while curr >= 0 and (doc[curr].pos_ in {"NOUN", "PROPN", "ADJ"} or doc[curr].text == "-"):
-                    protected_ids.add(curr)
-                    curr -= 1
-
-        return protected_ids
-
-    def transform_function(self, text: str) -> str:
-        doc = nlp(text)
-        protected_ids = self._get_protected_token_indices(doc)
-
-        # Build candidate pool: length >= 4, strictly alphabetic, not in protected index set
-        candidate_indices = [
-            token.i for token in doc
-            if len(token.text) >= 4
-            and token.text.isalpha()
-            and token.i not in protected_ids
-        ]
-
-        # If no words satisfy eligibility criteria, return unchanged input
-        if not candidate_indices:
-            return text
-
-        # Calculate mutation quota constrained by candidate pool size
-        num_mutated = math.ceil(len(candidate_indices) * self.replace_perc)
-        selected_ids = self.rand.sample(candidate_indices, min(num_mutated, len(candidate_indices)))
-
-        # Retain exact token formatting and spacing via spaCy's text_with_ws
-        tokens = [token.text_with_ws for token in doc]
-        mutated_tokens = self.object_transform(selected_ids, tokens)
-
-        return "".join(mutated_tokens)
-
-    def object_transform(self, ids: List[int], text: List[str]) -> List[str]:
-        for i in ids:
-            full_token = text[i]
-
-            # Separate core alphabetic string from trailing whitespace
-            core_word = full_token.rstrip()
-            trailing_whitespace = full_token[len(core_word):]
-
-            if len(core_word) > 3:
-                # Retry up to 10 times to prevent no-op outcomes on duplicate internal characters
-                for _ in range(10):
-                    middle_chars = self.rand.sample(core_word[1:-1], len(core_word) - 2)
-                    new_word = core_word[0] + "".join(middle_chars) + core_word[-1]
-
-                    if new_word != core_word:
-                        text[i] = new_word + trailing_whitespace
-                        break
-
-        return text
-
-# original MR-7
 class ITRandomiseCharacterOrderInWordKeepingEnds(WordRandomBase):
-    def transform_function(self, text):
+    """
+    Word-level random character within word except the ending.
+    """
+
+    def transform_function(self, text) -> str:
         tokens = self.tokenise(text)
         ids_at_least_4 = [i for i, token in enumerate(tokens) if len(token) >= 4]
         num_mutated = math.ceil(len(ids_at_least_4) * self.replace_perc)
@@ -765,7 +540,7 @@ class ITRandomiseCharacterOrderInWordKeepingEnds(WordRandomBase):
         new_text = self.object_transform(ids, tokens)
         return self.join_tokens(new_text)
     
-    def object_transform(self, ids: list, text):
+    def object_transform(self, ids: list, text: list) -> list:
         for i in ids:
             if len(text[i]) > 3:
                 for _ in range(10): # tries to get different word 10 times
@@ -777,10 +552,14 @@ class ITRandomiseCharacterOrderInWordKeepingEnds(WordRandomBase):
 
 # MR-9
 class ITAddRandomWordAfter(WordRandomBase):
-    def get_random_word(self):
+    """
+    Word-level random addition word after original one.
+    """
+
+    def get_random_word(self) -> str:
         return self.rand.choice(RANDOM_WORDS)
     
-    def object_transform(self, ids: list, text):
+    def object_transform(self, ids: list, text: list) -> list:
         out_list = []
         for i, t in enumerate(text):
             out_list.append(t)
@@ -791,218 +570,19 @@ class ITAddRandomWordAfter(WordRandomBase):
 
 
 class SentenceRandomBase(ObjectRandomBase):
-    def tokenise(self, text):
+    """
+    Sentence-level random engine.
+    """
+
+    def tokenise(self, text) -> list:
         return sent_tokenize(text)
     
-    def join_tokens(self, tokens):
+    def join_tokens(self, tokens) -> str:
         return ' '.join(tokens)
-
-# not used
-class ITDeleteSentences(SentenceRandomBase):
-    def object_transform(self, ids: list, text: list):
-        return [sentence for i, sentence in enumerate(text) if i not in ids]
-
-# not used
-class ITReplaceSentences(SentenceRandomBase):
-    def __init__(self, transform_indices=[[0]], replace_perc=0.1, rand_seed=42):
-        super().__init__(transform_indices, replace_perc, rand_seed)
-        self.data = RANDOM_SENTENCES
-
-    def object_transform(self, ids: list, text: list):
-        dummy_sentence = self.rand.choice(self.data)
-        for i in ids:
-            text[i] = dummy_sentence
-        return text
-
-# shared spaCy model for the dependency-parse-based transforms below (MR-136, MR-149)
-_SPACY_NLP = None
-def get_spacy_nlp():
-    global _SPACY_NLP
-    if _SPACY_NLP is None:
-        _SPACY_NLP = spacy.load("en_core_web_sm")
-    return _SPACY_NLP
-
-# MR-136 augmenter (used via ITNlpaug, augment_type='passive_active')
-class PassiveActiveAugmenter:
-    _PRONOUN_SUBJ_TO_OBJ = {"i": "me", "he": "him", "she": "her", "we": "us", "they": "them", "who": "whom"}
-    _PRONOUN_OBJ_TO_SUBJ = {v: k for k, v in _PRONOUN_SUBJ_TO_OBJ.items()}
-
-    def __init__(self):
-        self.nlp = get_spacy_nlp()
-
-    def augment(self, text):
-        doc = self.nlp(text)
-        return ' '.join(self._convert_sentence(sent) for sent in doc.sents)
-
-    def _convert_sentence(self, sent):
-        root = next((tok for tok in sent if tok.dep_ == "ROOT" and tok.pos_ in ("VERB", "AUX")), None)
-        if root is None:
-            return sent.text
-        return self._active_to_passive(sent, root) or self._passive_to_active(sent, root) or sent.text
-
-    def _is_plural(self, token):
-        return token.tag_ in ("NNS", "NNPS")
-
-    def _recase(self, span, capitalize_first):
-        tokens = list(span)
-        if len(tokens) == 1 and tokens[0].pos_ == "PRON":
-            word = tokens[0].text.lower()
-            text = self._PRONOUN_SUBJ_TO_OBJ.get(word) or self._PRONOUN_OBJ_TO_SUBJ.get(word) or tokens[0].text
-        else:
-            text = span.text
-            if tokens[0].pos_ != "PROPN" and text:
-                text = text[0].lower() + text[1:]
-        if capitalize_first and text:
-            text = text[0].upper() + text[1:]
-        return text
-
-    def _be_form(self, tag, plural):
-        forms = pyinflect.getInflection("be", tag)
-        if not forms:
-            return None
-        return forms[1] if (plural and len(forms) > 1) else forms[0]
-
-    def _end_punct(self, sent):
-        return sent[-1].text if sent[-1].pos_ == "PUNCT" else "."
-
-    # e.g. "Alex discovered penicillin." -> "Penicillin was discovered by Alex."
-    def _active_to_passive(self, sent, root):
-        if root.tag_ not in ("VBD", "VBZ", "VBP"):
-            return None
-        subj = next((c for c in root.children if c.dep_ == "nsubj"), None)
-        dobj = next((c for c in root.children if c.dep_ == "dobj"), None)
-        if subj is None or dobj is None:
-            return None
-        if any(c.dep_ in ("aux", "auxpass", "neg") for c in root.children):
-            return None  # skip modals/negation/already-passive constructs we don't model
-
-        participle = pyinflect.getInflection(root.lemma_, "VBN")
-        aux = self._be_form(root.tag_, self._is_plural(dobj))
-        if not participle or aux is None:
-            return None
-
-        subj_span = sent.doc[subj.left_edge.i: subj.right_edge.i + 1]
-        dobj_span = sent.doc[dobj.left_edge.i: dobj.right_edge.i + 1]
-        new_subject = self._recase(dobj_span, capitalize_first=True)
-        new_object = self._recase(subj_span, capitalize_first=False)
-        return f"{new_subject} {aux} {participle[0]} by {new_object}{self._end_punct(sent)}"
-
-    # e.g. "Penicillin was discovered by Alex." -> "Alex discovered penicillin."
-    def _passive_to_active(self, sent, root):
-        if root.tag_ != "VBN":
-            return None
-        nsubjpass = next((c for c in root.children if c.dep_ == "nsubjpass"), None)
-        auxpass = next((c for c in root.children if c.dep_ == "auxpass"), None)
-        agent_prep = next((c for c in root.children if c.dep_ == "agent"), None)
-        if nsubjpass is None or auxpass is None or agent_prep is None:
-            return None
-        pobj = next((c for c in agent_prep.children if c.dep_ == "pobj"), None)
-        if pobj is None or any(c.dep_ in ("aux", "neg") for c in root.children):
-            return None
-
-        if auxpass.tag_ == "VBD":
-            verb_tag = "VBD"
-        elif auxpass.text.lower() == "am" or auxpass.tag_ == "VBP":
-            verb_tag = "VBP"
-        else:
-            verb_tag = "VBP" if self._is_plural(pobj) else "VBZ"
-
-        verb_form = pyinflect.getInflection(root.lemma_, verb_tag)
-        if not verb_form:
-            return None
-
-        nsubjpass_span = sent.doc[nsubjpass.left_edge.i: nsubjpass.right_edge.i + 1]
-        pobj_span = sent.doc[pobj.left_edge.i: pobj.right_edge.i + 1]
-        new_subject = self._recase(pobj_span, capitalize_first=True)
-        new_object = self._recase(nsubjpass_span, capitalize_first=False)
-        return f"{new_subject} {verb_form[0]} {new_object}{self._end_punct(sent)}"
-
-
-# MR-149
-class ITSingularPlural(SingleInputTransformer):
-    def singular_plural(self, text):
-        nlp = get_spacy_nlp()
-        doc = nlp(text)
-        return ' '.join(self._convert_sentence(sent) for sent in doc.sents)
-
-    def _convert_sentence(self, sent):
-        replacements = {}  # token.i -> replacement text, or None to drop the token
-        insertions = {}    # token.i -> text to insert before this token
-        verb_targets = {}  # governing verb token.i -> new subject number ('singular'/'plural')
-
-        for tok in sent:
-            if tok.pos_ != "NOUN" or tok.tag_ not in ("NN", "NNS"):
-                continue
-            if any(c.dep_ == "nummod" for c in tok.children):
-                continue  # skip numeral-modified nouns (e.g. "three boats") - can't singularise sensibly
-
-            is_plural = tok.tag_ == "NNS"
-            forms = pyinflect.getInflection(tok.lemma_, "NN" if is_plural else "NNS")
-            if not forms:
-                continue
-            replacements[tok.i] = forms[0]
-
-            # match by tag rather than dep_=='det' since the parser sometimes mislabels
-            # determiners on unusual sentences (e.g. temporal "this")
-            det = next((c for c in tok.children if c.tag_ == "DT"), None)
-            if is_plural:
-                # plural -> singular: fix demonstratives, or add an indefinite article if bare
-                if det is not None:
-                    dtext = det.text.lower()
-                    if dtext == "these":
-                        replacements[det.i] = "this"
-                    elif dtext == "those":
-                        replacements[det.i] = "that"
-                else:
-                    insertions[tok.i] = "an" if forms[0][0].lower() in "aeiou" else "a"
-            else:
-                # singular -> plural: drop the indefinite article, fix demonstratives
-                if det is not None:
-                    dtext = det.text.lower()
-                    if dtext in ("a", "an"):
-                        replacements[det.i] = None
-                    elif dtext == "this":
-                        replacements[det.i] = "these"
-                    elif dtext == "that":
-                        replacements[det.i] = "those"
-
-            if tok.dep_ in ("nsubj", "nsubjpass"):
-                verb_targets[tok.head.i] = "singular" if is_plural else "plural"
-
-        # keep the governing verb (and any 'be' aux/copula) agreeing with the new subject number
-        for verb_i, new_number in verb_targets.items():
-            verb = sent.doc[verb_i]
-            for vt in [verb] + [c for c in verb.children if c.dep_ in ("aux", "auxpass")]:
-                if vt.lemma_ == "be" or vt.tag_ in ("VBZ", "VBP"):
-                    forms = pyinflect.getInflection(vt.lemma_, "VBZ" if new_number == "singular" else "VBP")
-                    if forms:
-                        replacements[vt.i] = forms[0]
-
-        out = []
-        for tok in sent:
-            insertion = insertions.get(tok.i)
-            if insertion is not None:
-                out.append(insertion)
-                out.append(' ')
-            if tok.i in replacements:
-                new_text = replacements[tok.i]
-                if new_text is None:
-                    continue  # dropped (e.g. removed "a"/"an"); also drops its trailing whitespace
-                out.append(new_text)
-            else:
-                out.append(tok.text)
-            out.append(tok.whitespace_)
-
-        result = ''.join(out).strip()
-        return result[0].upper() + result[1:] if result else result
-
-    def input_transformation(self, input: list):
-        return self.transform_input(input, self.singular_plural)
-
 
 
 # NLPAUG
-# MR 126 (keyboard), 127 (spelling), 128 (ocr), 120 (back_translation), 136 (passive_active)
+# MR 126 (keyboard), 127 (spelling), 128 (ocr), 120 (back_translation)
 
 nlpaug_kwargs = {
     'keyboard': {
@@ -1012,6 +592,12 @@ nlpaug_kwargs = {
     'ocr': {
         'aug_char_p': 0.1,
         'aug_word_p': 0.1,
+    },
+    'antonym': {
+        'lang': 'eng',
+        'stopwords': ['is', 'am', 'are', 'be', 'do', 'does'],
+        'tokenizer': CustomAugTokenizer,
+        'reverse_tokenizer': CustomAugReverseTokenizer,
     },
     'spelling': {
         'aug_p': 0.1,
@@ -1023,34 +609,43 @@ nlpaug_kwargs = {
     },
     'synonym': {
         'aug_src': 'wordnet',
+        'lang': 'eng',
+        'stopwords': ['is', 'am', 'are', 'be', 'do', 'does'],
+        'tokenizer': CustomAugTokenizer,
+        'reverse_tokenizer': CustomAugReverseTokenizer,
     },
     'back_translation': {},
-    'passive_active': {},
 }
 
 initialised_augmenter_map = {
     'keyboard': nac.KeyboardAug(**nlpaug_kwargs['keyboard']),
     'ocr': nac.OcrAug(**nlpaug_kwargs['ocr']),
-    'antonym': naw.AntonymAug(),
+    'antonym': SmartAntonymAug(**nlpaug_kwargs['antonym']),
     #'random_delete_word': naw.RandomWordAug(),
     'random_insert_word': naw.WordEmbsAug(**nlpaug_kwargs['random_insert_word']),
     'spelling': naw.SpellingAug(**nlpaug_kwargs['spelling']),
-    'synonym': naw.SynonymAug(**nlpaug_kwargs['synonym']),
+    'synonym': SmartSynonymAug(**nlpaug_kwargs['synonym']),
     'back_translation': naw.BackTranslationAug(**nlpaug_kwargs['back_translation']),
-    'passive_active': PassiveActiveAugmenter(**nlpaug_kwargs['passive_active']),
 }
 
 class ITNlpaug(SingleInputTransformer):
+    """
+    The core engine for nlpaug with single input transformation.
+
+    :param str augment_type: Flag for the type of augmentation.
+    :param list(list) transform_indices: Indices of transformation.
+    """
+
     def __init__(self, augment_type: str, transform_indices=[[0]], **augmenter_kwargs):
         super().__init__(transform_indices)
         self.augmenter = self._initialize_augmenter(augment_type, **augmenter_kwargs)
 
-    def _initialize_augmenter(self, augmenter_type, **kwargs):
+    def _initialize_augmenter(self, augmenter_type, **kwargs) -> dict:
         augmenter_map = {
             'keyboard': nac.KeyboardAug,
             'ocr': nac.OcrAug,
             # 'random_char': nac.RandomCharAug,
-            'antonym': naw.AntonymAug,
+            'antonym': SmartAntonymAug,
             # 'contextual_word_embs': naw.ContextualWordEmbsAug,
             # 'random_word': naw.RandomWordAug,
             'random_insert_word': naw.WordEmbsAug,
@@ -1061,7 +656,6 @@ class ITNlpaug(SingleInputTransformer):
             # 'tfidf': naw.TfIdfAug,
             # 'word_embs': naw.WordEmbsAug,
             'back_translation': naw.BackTranslationAug,
-            'passive_active': PassiveActiveAugmenter,
             # 'reserved': naw.ReservedAug,
             # 'contextual_word_embs_sentence': nas.ContextualWordEmbsForSentenceAug,
             # 'abst_summ': nas.AbstSummAug,
@@ -1074,20 +668,97 @@ class ITNlpaug(SingleInputTransformer):
         # return augmenter_map[augmenter_type](**kwargs)
         return initialised_augmenter_map[augmenter_type]
 
-    def nlp_transform(self, input_val):
+    def nlp_transform(self, input_val) -> str:
         augmented_text = self.augmenter.augment(input_val)
-        return augmented_text if isinstance(augmented_text, str) else augmented_text[0]
+        if isinstance(augmented_text, str):
+            return augmented_text
+        if isinstance(augmented_text, list) and len(augmented_text) > 0:
+            return augmented_text[0]
+        #return augmented_text if isinstance(augmented_text, str) else augmented_text[0]
+        return input_val
     
-    def input_transformation(self, input: list):
+    def input_transformation(self, input: list) -> list:
+        """
+        Transform given paragraph.
+        """
         return self.transform_input(input, self.nlp_transform)
 
 
 
-
-
 # KEYWORD-BASED MRS
+class BERTKeywordBase(CleanText, GPTRunner, ITBase):
+    """
+    A keyword selection system featuring KeyBERT.
+
+    :param tuple(int,int) keyphrase_ngram_range: the range of ngram that will be use in KeyBERT.
+    """
+    
+    @staticmethod
+    def get_keyword_base():
+        return "bert"
+
+    def __init__(self, keyphrase_ngram_range=[1, 2], **kwargs):
+        super().__init__(**kwargs) # consume only what it use
+        self.keyphrase_ngram_range = keyphrase_ngram_range
+
+    def get_keywords(self, input: str) -> str:
+        print("Using keyphrase_ngram_range:", self.keyphrase_ngram_range)
+        keywords = kw_model.extract_keywords(
+            input,
+            keyphrase_ngram_range=tuple(self.keyphrase_ngram_range),
+            stop_words="english"
+        )
+        keywords = [kw for kw, _ in keywords]
+        print("Return keywords", keywords)
+        return keywords
+
+    def bind_context_kw(self, context: list, keywords: list) -> list:
+        if isinstance(context, list):
+            context = 'n'.join(context)
+        print("\n", "From bind_context_kw", "\n", [context, keywords])
+        return [context, keywords]
+
+class NERKeywordBase(CleanText, GPTRunner, ITBase):
+    """
+    A keyword selection system featuring NER concept.
+    """
+
+    @staticmethod
+    def get_keyword_base():
+        return "ner"
+    
+    def __init__(self, target_labels: Optional[set] = None, **kwargs):
+        super().__init__(**kwargs)
+        self.target_labels = target_labels
+
+    def get_keywords(self, input: str) -> list[str]:
+        doc = nlp(input)
+        keywords = []
+        seen = set()
+
+        for ent in doc.ents:
+            if self.target_labels and ent.label_ not in self.target_labels:
+                continue
+
+            cleaned_ent = self.clean_text(ent.text)
+            if cleaned_ent and cleaned_ent not in seen:
+                seen.add(cleaned_ent)
+                keywords.append(cleaned_ent)
+
+        print("Return NER keywords:", keywords)
+        return keywords
+
+    def bind_context_kw(self, context: list | str, keywords: list | str) -> list:
+        if isinstance(context, list):
+            context = '\n'.join(context)
+        return [context, keywords]
+
 
 class GPTKeywordBase(CleanText, GPTRunner, ITBase):
+    @staticmethod
+    def get_keyword_base():
+        return "gpt"
+
     def get_keywords_gpt(self, input):
         prompt_template = "Identify names, pronouns, country names, occupations, and similar keywords in the following text:\n\"{INPUT_0}\"\nOnly output the list of words, nothing else."
         examples = [
@@ -1100,20 +771,136 @@ class GPTKeywordBase(CleanText, GPTRunner, ITBase):
         keywords = self.get_keywords_gpt(input)
         keywords_list = re.split(r'[,\n]+\s*', keywords)
         keywords_list_cleaned = [self.clean_text(keyword) for keyword in keywords_list]
+        print("Return keywords", keywords_list_cleaned)
         return keywords_list_cleaned
     
     def bind_context_kw(self, context, keywords):
         if isinstance(context, list):
             context = '\n'.join(context)
         return [context, keywords]
-    
 
-class ReplaceKeyword(GPTKeywordBase):
-    def replace_words(self, text: str, words_from: list[str], words_to: list[str]):
-        # return self.replace_words_manual(text, words_from, words_to)
-        return self.replace_words_gpt(text, words_from, words_to)
 
-    def replace_words_manual(self, text: str, words_from: list[str], words_to: list[str]):
+class ParaphraseMarian(CleanText, GPTRunner, ITBase):
+    """
+    Paraphrase input text sentence-by-sentence via Back-Translation using MarianMT.
+    :param str src_lang: Source language code (default: "en")
+    :param str pivot_lang: Pivot language code (default: "de", alternatives: "fr", "es")
+    :param list(list) transform_indices: Indices of input list to transform
+    """
+
+    def __init__(
+        self,
+        src_lang: str = "en",
+        pivot_lang: str = "de",
+        transform_indices=[[0], [1], [0, 1]],
+        **kwargs
+    ):
+        super().__init__(transform_indices=transform_indices, **kwargs)
+        fwd_name = f"Helsinki-NLP/opus-mt-{src_lang}-{pivot_lang}"
+        bwd_name = f"Helsinki-NLP/opus-mt-{pivot_lang}-{src_lang}"
+
+        self.fwd_tok = MarianTokenizer.from_pretrained(fwd_name)
+        self.fwd_mod = MarianMTModel.from_pretrained(fwd_name).to(DEVICE).eval()
+        self.bwd_tok = MarianTokenizer.from_pretrained(bwd_name)
+        self.bwd_mod = MarianMTModel.from_pretrained(bwd_name).to(DEVICE).eval()
+
+    def paraphrase_text(self, text: str) -> str:
+        if not text or not text.strip():
+            return text
+
+        sentences = sent_tokenize(text)
+        if not sentences:
+            return text
+
+        # Step 1: Forward translation (e.g., EN -> DE)
+        inputs_fwd = self.fwd_tok(
+            sentences, return_tensors="pt", padding=True, truncation=True, max_length=512).to(DEVICE)
+        with torch.no_grad():
+            translated_fwd = self.fwd_mod.generate(**inputs_fwd, max_new_tokens=512)
+        pivot_texts = self.fwd_tok.batch_decode(translated_fwd, skip_special_tokens=True)
+
+        # Step 2: Backward translation (e.g., DE -> EN)
+        inputs_bwd = self.bwd_tok(
+            pivot_texts, return_tensors="pt", padding=True, truncation=True, max_length=512).to(DEVICE)
+        with torch.no_grad():
+            translated_bwd = self.bwd_mod.generate(**inputs_bwd, max_new_tokens=512)
+        paraphrased_sentences = self.bwd_tok.batch_decode(translated_bwd, skip_special_tokens=True)
+
+        return " ".join(paraphrased_sentences)
+
+    def input_transformation(self, input: list) -> list:
+        return self.transform_input(input, self.paraphrase_text)
+
+
+class ParaphraseQCPG(CleanText, GPTRunner, ITBase):
+    """
+    Paraphrase input text sentence-by-sentence using IBM QCPG.
+    :param str model_name: Hugging Face model ID (default: "ibm/qcpg-sentences")
+    :param float lexical: Lexical diversity control (0.0 - 1.0)
+    :param float syntactic: Syntactic diversity control (0.0 - 1.0)
+    :param float semantic: Semantic similarity control (0.0 - 1.0)
+    :param list(list) transform_indices: Indices of input list to transform
+    """
+
+    def __init__(
+        self,
+        model_name: str = "ibm/qcpg-sentences",
+        lexical: float = 0.30,
+        syntactic: float = 0.50,
+        semantic: float = 0.85,
+        transform_indices=[[0], [1], [0, 1]],
+        **kwargs
+    ):
+        super().__init__(transform_indices=transform_indices, **kwargs)
+        self.lexical = lexical
+        self.syntactic = syntactic
+        self.semantic = semantic
+
+        self.tokenizer = AutoTokenizer.from_pretrained(model_name)
+        self.model = AutoModelForSeq2SeqLM.from_pretrained(model_name).to(DEVICE).eval()
+
+    def paraphrase_text(self, text: str) -> str:
+        if not text or not text.strip():
+            return text
+
+        sentences = sent_tokenize(text)
+        if not sentences:
+            return text
+
+        prompts = [
+            f"lexical: {self.lexical:.2f}, syntactic: {self.syntactic:.2f}, semantic: {self.semantic:.2f} | {s}"
+            for s in sentences
+        ]
+        inputs = self.tokenizer(
+            prompts, return_tensors="pt", padding=True, truncation=True, max_length=512).to(DEVICE)
+        with torch.no_grad():
+            outputs = self.model.generate(
+                **inputs,
+                max_new_tokens=512,
+                num_beams=4,
+                early_stopping=True
+            )
+        paraphrased_sentences = self.tokenizer.batch_decode(outputs, skip_special_tokens=True)
+
+        return " ".join(paraphrased_sentences)
+
+    def input_transformation(self, input: list) -> list:
+        return self.transform_input(input, self.paraphrase_text)
+
+   
+# Inheritant option; GPTKeywordBase(default), BERTKeywordBase, NERKeywordBase, ParaphraseMarian, ParaphraseQCPG
+class ReplaceKeyword(ParaphraseMarian):
+    """
+    Keyword replace engine
+    """
+
+    def replace_words(self, text: str, words_from: list[str], words_to: list[str]) -> str:
+        if self.get_keyword_base == "gpt":
+            return self.replace_words_gpt(text, words_from, words_to)
+        else:
+            return self.replace_words_manual(text, words_from, words_to) # Use manual instead!
+
+    def replace_words_manual(self, text: str, words_from: list[str], words_to: list[str]) -> str:
         for word_from, word_to in zip(words_from, words_to):
             text = re.sub(r'\b' + word_from + r'\b', word_to, text, flags=re.IGNORECASE)
         return text
@@ -1128,8 +915,104 @@ class ReplaceKeyword(GPTKeywordBase):
         pass
 
 
+# Dictionary construction
+class SimilarityDictionary:
+    """
+    Dictionary of similar word <In progress>.
+
+    :param set vocab: A set of vocabulary.
+    """
+
+    def __init__(self, vocab):
+        self.model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
+        self.vocab = vocab
+        self.embeddings = self.model.encode(
+            vocab,
+            normalize_embeddings=True
+        )
+    
+    def nearest(self, keyword, min_score=0.60, max_score=0.80) -> str:
+        emb = self.model.encode(
+            keyword,
+            normalize_embeddings=True
+        )
+
+        scores = cos_sim(emb, self.embeddings)[0]
+
+        print("Max Score in Matrix:", scores.max().item())
+        print("Min Score in Matrix:", scores.min().item())
+        print("Shape of Embeddings:", self.embeddings.shape)
+        print("Length of Vocab:", len(self.vocab))
+        
+        order = scores.argsort(descending=True)
+
+        for idx in order:
+            idx = idx.item()
+
+            word = self.vocab[idx]
+            # print("OG Keyword:", keyword)
+            # print("Looking at word:", word)
+            score = float(scores[idx])
+            # print("Score:", score)
+
+            # Skip identical word
+            if word.lower() == keyword.lower():
+                continue
+
+            # Skip if similarity is too low or too high
+            if not (min_score <= score <= max_score):
+                continue
+
+            return word
+
+        # No suitable replacement found
+        return keyword
+    
+    def farthest(self, keyword, min_score=0.30, max_score=0.59) -> str:
+        emb = self.model.encode(
+            keyword,
+            normalize_embeddings=True
+        )
+
+        scores = cos_sim(emb, self.embeddings)[0]
+
+        print("Max Score in Matrix:", scores.max().item())
+        print("Min Score in Matrix:", scores.min().item())
+        print("Shape of Embeddings:", self.embeddings.shape)
+        print("Length of Vocab:", len(self.vocab))
+        
+        order = scores.argsort(descending=False)
+
+        for idx in order:
+            idx = idx.item()
+
+            word = self.vocab[idx]
+            # print("OG Keyword:", keyword)
+            # print("Looking at word:", word)
+            score = float(scores[idx])
+            # print("Score:", score)
+
+            # Skip identical word
+            if word.lower() == keyword.lower():
+                continue
+
+            if not (min_score <= score <= max_score):
+                continue
+
+            return word
+
+        # No suitable replacement found
+        return keyword
+
+
 # 137 - CATEGORY
 class ITReplaceKeywordCategory(ReplaceKeyword):
+    """
+    Keyword replace with same category. For example, <I like train> -> <I like car>.
+
+    <Not work as expected>
+    """
+
     def get_replace_examples(self):
         return [[[
             "Sarah is an American software engineer. She works for Microsoft.", 
@@ -1156,14 +1039,43 @@ class ITReplaceKeywordCategory(ReplaceKeyword):
         outputs = [self.replace_words(input_val, keywords_list, category_words) for input_val in input]
         return [outputs]
 
-class ITReplaceKeywordCategoryQA(ITReplaceKeywordCategory):
-    def input_transformation(self, input: list):
-        keywords_list = self.get_keywords(input[1]) # keywords from question
+class ITReplaceKeywordCategorySpacy(ReplaceKeyword):
+    """
+    Keyword replace with same category. For example, <I like train> -> <I like car>.
+
+    <Not work as expected>
+    """
+    def get_word_same_category(self, input) -> str:
+        similarity = SimilarityDictionary(vocab)
+        new_word = similarity.nearest(input)
+        cleaned_new_word = self.clean_text(new_word)
+        return cleaned_new_word
+
+    def input_transformation(self, input: list) -> list:
+        combined_inputs = '\n\n'.join(input)
+        keywords_list = self.get_keywords(combined_inputs)
         category_words = [self.get_word_same_category(keyword) for keyword in keywords_list]
         outputs = [self.replace_words(input_val, keywords_list, category_words) for input_val in input]
         return [outputs]
 
-class ITReplaceKeywordCategoryRE(ITReplaceKeywordCategory):
+
+class ITReplaceKeywordCategoryQA(ITReplaceKeywordCategory): # Option: ITReplaceKeywordCategory(default), ITReplaceKeywordCategorySpacy
+    """
+    Keyword replace with same category for Question Answering task.
+    """
+
+    def input_transformation(self, input: list) -> list:
+        keywords_list = self.get_keywords(input[1]) # keywords from question
+        print("Keyword list:", keywords_list)
+        category_words = [self.get_word_same_category(keyword) for keyword in keywords_list]
+        outputs = [self.replace_words(input_val, keywords_list, category_words) for input_val in input]
+        return [outputs]
+
+class ITReplaceKeywordCategoryRE(ITReplaceKeywordCategory): # Option: ITReplaceKeywordCategory(default), ITReplaceKeywordCategorySpacy
+    """
+    Keyword replace with same category for Relation Extraction task.
+    """
+
     def input_transformation(self, input: list):
         keywords = [input[1], input[2]] # keywords are entities
         keywords_list = [self.clean_text(keyword) for keyword in keywords]
@@ -1172,9 +1084,19 @@ class ITReplaceKeywordCategoryRE(ITReplaceKeywordCategory):
         output = [context_new, category_words[0], category_words[1]]
         return [output]
 
-# 8 - SYNONYM - OG
-class ITReplaceKeywordSynonym_og(SingleInputTransformer, ReplaceKeyword):
-    def get_replace_examples(self):
+# 8 - SYNONYM
+# Option: ITReplaceKeywordSynonym(default), ITReplaceKeywordSynonymNlpaug
+class ITReplaceKeywordSynonym(SingleInputTransformer, ReplaceKeyword):
+    """
+    Replace keyword with synonym.
+    """
+
+    def __init__(self, core="gpt", *args, **kwargs):
+        kwargs.pop("transform_indices", None)
+        super().__init__(*args, **kwargs)
+        self.core = core
+
+    def get_replace_examples(self) -> list:
         return [[[
             "Sam walked to the store to buy an apple.", 
             "walked -> travelled\nslowly -> unhurriedly\nbuy -> purchase\nstore -> shop"], 
@@ -1183,7 +1105,7 @@ class ITReplaceKeywordSynonym_og(SingleInputTransformer, ReplaceKeyword):
             "buy -> purachase\nclothes -> garments\nexpensive -> pricy\nwhy -> for what reason\nfull -> complete"], 
             "I wonder for what reason garments are so pricy."],]
 
-    def get_synonym(self, input):
+    def get_synonym(self, input) -> str:
         prompt_template = "Context:\n\"{INPUT_0}\"\nMaking sense in this context, give a synonym for \"{INPUT_1}\". If the word has no synonym, simply output the word itself."
         examples = [
             [["Sam walked to the store to buy an apple.", "walked"], "travelled"],
@@ -1192,82 +1114,72 @@ class ITReplaceKeywordSynonym_og(SingleInputTransformer, ReplaceKeyword):
         new_word = self.run_gpt(input, prompt_template, examples)
         cleaned_new_word = self.clean_text(new_word)
         return cleaned_new_word
+
+    def get_synonym_nlpaug(self, input) -> str:
+        nlpaug = ITNlpaug(augment_type="synonym") # init augmenter
+        new_word = nlpaug.nlp_transform(input) # use ITNlpaug Antonmy feature.
+        print("new_word:", new_word)
+        cleaned_new_word = self.clean_text(new_word)
+        return cleaned_new_word
+    
+    def get_synonym_spacy(self, input) -> str:
+        similarity = SimilarityDictionary(vocab)
+        new_word = similarity.nearest(input)
+        cleaned_new_word = self.clean_text(new_word)
+        return cleaned_new_word
     
     def replace_synonym(self, input):
-        keywords = self.get_keywords(input)
-        synonym_words = [self.get_synonym(self.bind_context_kw(input, keyword)) for keyword in keywords]
-        return self.replace_words(input, keywords, synonym_words)
-
-    def input_transformation(self, input: list):
-        return self.transform_input(input, self.replace_synonym)
-
-# 8 - SYNONYM - prompt_template
-class ITReplaceKeywordSynonym(SingleInputTransformer, ReplaceKeyword):
-    def get_replace_examples(self):
-        return [[[
-            "Sam walked to the store to buy an apple.", 
-            "walked -> travelled\nslowly -> unhurriedly\nbuy -> purchase\nstore -> shop"], 
-            "I travelled to the shop to purchase an apple."],
-            [["I wonder why clothes are so expensive.", 
-            "buy -> purachase\nclothes -> garments\nexpensive -> pricy\nwhy -> for what reason\nfull -> complete"], 
-            "I wonder for what reason garments are so pricy."],]
-
-    def get_synonym(self, input):
-        prompt_template = "Context:\n\"{INPUT_0}\"\nMaking sense in this context, give a synonym for \"{INPUT_1}\". Don’t change technical terms, proper nouns, model names, or acronyms (e.g., MCQA, MMT, AI), leave it unchanged. Preserve compound hyphens (e.g., 'Multiple-choice') and exact casing. If replacing the word changes the context, keep the original word unchanged. Do not replace words with generic/unrelated words. Maintain strict grammatical correctness. If the word has no synonym, simply output the word itself. Maintain exact Part-of-Speech, tense, and singular/plural forms (e.g., Noun -> Noun, Plural -> Plural)."
-        examples = [
-            [["Extensive experiments demonstrate continuous improvements across models.", "experiments"], "tests"],
-            [["I wonder why clothes are so expensive in this store.", "expensive"], "pricey"],
-            [["We evaluate on multi-source settings.", "multi-source"], "multi-source"]
-        ]
-        new_word = self.run_gpt(input, prompt_template, examples)
-        #cleaned_new_word = self.clean_text(new_word)
-        #return cleaned_new_word
-        return new_word
-   
-    #def replace_synonym(self, input):
-    #    keywords = self.get_keywords(input)
-    #    synonym_words = [self.get_synonym(self.bind_context_kw(input, keyword)) for keyword in keywords]
-    #    return self.replace_words(input, keywords, synonym_words)
-
-    def replace_synonym(self, input):
-        keywords = self.get_keywords(input)
+        keywords = []
         synonym_words = []
-        
-        # Set Cosine Similarity threshold to filter out semantic drifts/out-of-context predictions
-        SIMILARITY_THRESHOLD = 0.75 
-        
-        for keyword in keywords:
-            # Generate target synonym using the model with context
-            candidate = self.get_synonym(self.bind_context_kw(input, keyword))
-            
-            # Clean LLM output (strip quotes, spaces, and extra newlines)
-            if hasattr(self, 'clean_text'):
-                candidate = self.clean_text(candidate)
-            else:
-                candidate = candidate.strip(' "\'\n\r')
-            
-            # Case 1: If candidate is empty or identical to original keyword, keep original
-            if not candidate or candidate == keyword:
-                synonym_words.append(keyword)
-                continue
-            
-            # Case 2: Calculate Cosine Similarity between keyword and generated candidate
-            # (Replace 'compute_cosine_sim' with your actual similarity function/method)
-            sim_score = self.compute_cosine_sim(keyword, candidate)
-            
-            # Case 3: Filter by threshold
-            if sim_score >= SIMILARITY_THRESHOLD:
-                synonym_words.append(candidate) # Accept valid candidate
-            else:
-                # Fallback: Reject candidate if semantic drift occurs (e.g., sim < 0.75)
-                synonym_words.append(keyword)
-                
+        match self.core:
+            case "gpt":
+                print("Using gpt")
+                keywords = self.get_keywords(input)
+                synonym_words = [self.get_synonym(self.bind_context_kw(input, keyword)) for keyword in keywords]
+            case "nlpaug":
+                print("Using nlpaug")
+                keywords = self.get_keywords(input)
+                synonym_words = [self.get_synonym_nlpaug(keyword) for keyword in keywords]
+            case "spacy":
+                print("Using spacy")
+                keywords = self.get_keywords(input)
+                synonym_words = [self.get_synonym_spacy(keyword) for keyword in keywords]
+
+
+        print("keywords:", keywords)
+        print("synonym_words", synonym_words)
+
         return self.replace_words(input, keywords, synonym_words)
 
-    def input_transformation(self, input: list):
+    def input_transformation(self, input: list) -> list:
         return self.transform_input(input, self.replace_synonym)
+
+# class ITReplaceKeywordSynonymNlpaug(SingleInputTransformer, ReplaceKeyword):
+#     def get_synonym(self, input):
+#         nlpaug = ITNlpaug(augment_type="synonym") # init augmenter
+#         new_word = nlpaug.nlp_transform(input) # use ITNlpaug Antonmy feature.
+#         print("new_word:", new_word)
+#         cleaned_new_word = self.clean_text(new_word)
+#         return cleaned_new_word
+#
+#     def replace_synonym(self, input):
+#         keywords = self.get_keywords(input)
+#         synonym_words = [self.get_synonym(keyword) for keyword in keywords]
+#
+#         return self.replace_words(input, keywords, synonym_words)
+#
+#     def input_transformation(self, input: list):
+#         return self.transform_input(input, self.replace_synonym)
+
+
 
 class ReplaceKeywordDifferenceRE(ReplaceKeyword):
+    """
+    Replace keyword with different for Relation Extraction.
+
+    <Still use LLM>
+    """
+
     def get_keywords_gpt(self, text, input_1, input_2):
         prompt_template = "Here are two input words:\n\"{INPUT_1}\"\n\"{INPUT_2}\"\n\nIdentify names, pronouns, country names, occupations, and similar keywords in the following text that is associated with these words:\n\"{INPUT_0}\"\nOnly output the list of words, nothing else."
         examples = [
@@ -1284,8 +1196,16 @@ class ReplaceKeywordDifferenceRE(ReplaceKeyword):
         keywords_out = [keyword for keyword in keywords_list_cleaned if keyword not in cleaned_inputs] # remove entities if appear in keywords
         return keywords_out
 
-# 10 - ANTONYM -OG
-class ITReplaceKeywordAntonym_og(SingleInputTransformer, ReplaceKeyword):
+
+# 10 - ANTONYM
+# Option: ITReplaceKeywordAntonym(default), ITReplaceKeywordAntonymNlpaug
+class ITReplaceKeywordAntonym(SingleInputTransformer, ReplaceKeyword):
+
+    def __init__(self, core="gpt", *args, **kwargs):
+        kwargs.pop("transform_indices", None)
+        super().__init__(*args, **kwargs)
+        self.core = core
+
     def get_replace_examples(self):
         return [[[
             "She walked to the store to buy an apple.", 
@@ -1305,57 +1225,87 @@ class ITReplaceKeywordAntonym_og(SingleInputTransformer, ReplaceKeyword):
         new_word = self.run_gpt(input, prompt_template, examples)
         cleaned_new_word = self.clean_text(new_word)
         return cleaned_new_word
-    
-    def replace_antonym(self, input):
-        keywords = self.get_keywords(input)
-        antonym_words = [self.get_antonym(self.bind_context_kw(input, keyword)) for keyword in keywords]
-        return self.replace_words(input, keywords, antonym_words)
 
-    def input_transformation(self, input: list):
-        return self.transform_input(input, self.replace_antonym)
+    def get_antonym_nlpaug(self, input) -> str:
+        nlpaug = ITNlpaug(augment_type="antonym") # init augmenter
+        new_word = nlpaug.nlp_transform(input) # use ITNlpaug Antonmy feature.
+        print("new_word:", new_word)
+        cleaned_new_word = self.clean_text(new_word)
+        return cleaned_new_word
 
-# 10 - ANTONYM - prompt_template
-class ITReplaceKeywordAntonym(SingleInputTransformer, ReplaceKeyword):
-    def get_replace_examples(self):
-        return [[[
-            "She walked to the store to buy an apple.", 
-            "walked -> ran\nslowly -> quickly\nbuy -> sell\nstore -> home\nshe -> he"], 
-            "He ran to the home to sell an apple."],
-            [["In 1993, I broke my arm while cleaning my electric car.", 
-            "noisy -> silent\nmy -> your\nfull -> empty\nelectric -> petrol\ncleaning -> dirtying\nbroke -> fixed"], 
-            "In 1993, I fixed your arm while dirtying your petrol car."],]
-
-    def get_antonym(self, input):
-        # prompt_template = "Context:\n\"{INPUT_0}\"\nMaking sense in this context, give an antonym for \"{INPUT_1}\". If the word has no antonym, simply output the word itself."
-        prompt_template = "Replace eligible words in the following text with antonyms to change its meaning:\\n\"{INPUT_0}\"\\nRules:\\n1. NEVER replace technical terms, proper nouns, model names, or acronyms.\\n2. If a word lacks a clear, logical antonym in context, leave it unchanged. Do not replace words randomly or with generic terms.\\n3. Maintain grammatical correctness and logical structure.\\nOnly output the changed text, nothing else." 
-        examples = [
-            [["Is Scott and Sid based on a true story?"], "Is Scott and Sid based on a false story?"],
-            [["Most existing MCQA datasets are small in size, which increases the difficulty of model learning."], "Most existing MCQA datasets are large in size, which increases the difficulty of model learning."
-      ],
-        [["The proposed MMT framework is independent of backbone language models."], "The proposed MMT framework is dependent on backbone language models."],
-            [["Continuous improvements can be achieved on different backbone networks."], "Continuous declines can be achieved on different backbone networks."]
-        ]
-        new_word = self.run_gpt(input, prompt_template, examples)
+    def get_antonym_spacy(self, input) -> str:
+        similarity = SimilarityDictionary(vocab)
+        new_word = similarity.farthest(input)
         cleaned_new_word = self.clean_text(new_word)
         return cleaned_new_word
     
     def replace_antonym(self, input):
-        keywords = self.get_keywords(input)
-        antonym_words = [self.get_antonym(self.bind_context_kw(input, keyword)) for keyword in keywords]
+        keywords = []
+        antonym_words = []
+        match self.core:
+            case "gpt":
+                print("Using gpt")
+                keywords = self.get_keywords(input)
+                antonym_words = [self.get_antonym(self.bind_context_kw(input, keyword)) for keyword in keywords]
+            case "nlpaug":
+                print("Using nlpaug")
+                keywords = self.get_keywords(input)
+                antonmy_words = [self.get_antonym_nlpaug(keywords) for keyword in keywords]
+            case "spacy":
+                print("Using spacy")
+                keywords = self.get_keywords(input)
+                antonym_words = [self.get_antonym_spacy(keyword) for keyword in keywords]
+
+        print("keywords:", keywords)
+        print("antonym_words:", antonym_words)
+
         return self.replace_words(input, keywords, antonym_words)
 
     def input_transformation(self, input: list):
         return self.transform_input(input, self.replace_antonym)
 
-class ITReplaceKeywordAntonymQA(ITReplaceKeywordAntonym):
+
+# For QA task with MR 10
+# Option: ITReplaceKeywordAntonymQA(default), ITReplaceKeywordAntonymNlpaugQA
+class ITReplaceKeywordAntonymQA(ITReplaceKeywordAntonym): 
+    """
+    Replace keyword with antonym for Question Answering task.
+    """
+
+    def __init__(self, core="gpt", *args, **kwargs):
+        kwargs.pop("transform_indices", None)
+        super().__init__(core)
+        # core: str = "gpt", "nlpaug", "spacy"
+
     def input_transformation(self, input: list):
-        keywords = self.get_keywords(input[1]) # keywords from question
-        antonym_words = [self.get_antonym(self.bind_context_kw(input[1], keyword)) for keyword in keywords]
+        keywords = []
+        antonym_words = []
+        match self.core:
+            case "gpt":
+                print("Using gpt")
+                keywords = self.get_keywords(input[1]) # keywords from question
+                antonym_words = [self.get_antonym(self.bind_context_kw(input[1], keyword)) for keyword in keywords]
+            case "nlpaug":
+                print("Using nlpaug")
+                keywords = self.get_keywords(input[1])
+                antonmy_words = [self.get_antonym_nlpaug(keywords) for keyword in keywords]
+            case "spacy":
+                print("Using spacy")
+                keywords = self.get_keywords(input[1])
+                antonym_words = [self.get_antonym_spacy(keyword) for keyword in keywords]
+
+        print("keywords:", keywords)
+        print("antonym_words", antonym_words)
+
         output_c = self.replace_words(input[0], keywords, antonym_words)
         output_q = self.replace_words(input[1], keywords, antonym_words)
         return [[output_c, input[1]], [input[0], output_q]] # either, not both
 
-class ITReplaceKeywordAntonymRE(ReplaceKeywordDifferenceRE, ITReplaceKeywordAntonym):
+class ITReplaceKeywordAntonymRE(ReplaceKeywordDifferenceRE, ITReplaceKeywordAntonym): # Option: ITReplaceKeywordAntonym(default), ITReplaceKeywordAntonymNlpaug
+    """
+    Replace keyword with antonym for Relation Extraction task.
+    """
+
     def input_transformation(self, input: list):
         keywords = self.get_keywords(input[0], input[1], input[2])
         antonym_words = [self.get_antonym(self.bind_context_kw(input[0], keyword)) for keyword in keywords]
@@ -1366,6 +1316,10 @@ class ITReplaceKeywordAntonymRE(ReplaceKeywordDifferenceRE, ITReplaceKeywordAnto
 
 # 25 - RANDOM
 class ITReplaceKeywordRandom(SingleInputRandomBase, ReplaceKeyword):
+    """
+    Replace keyword with random.
+    """
+
     def get_replace_examples(self):
         return [[[
             "He walked to the store to buy an apple.", 
@@ -1375,24 +1329,27 @@ class ITReplaceKeywordRandom(SingleInputRandomBase, ReplaceKeyword):
             "software engineer -> carry\nSarah -> give\nAmerican -> light\nsandwich -> clear\nMicrosoft -> call"], 
             "Give is a light carry. She works for call."],]
 
-    def get_random_words(self, n):
+    def get_random_words(self, n) -> list:
         return list(self.rand.sample(RANDOM_WORDS, n))
     
-    def replace_random_word(self, input):
+    def replace_random_word(self, input) -> str:
         keywords = self.get_keywords(input)
         random_words = self.get_random_words(len(keywords))
         return self.replace_words(input, keywords, random_words)
 
-    def input_transformation(self, input: list):
+    def input_transformation(self, input: list) -> str:
         return self.transform_input(input, self.replace_random_word)
 
 class ITReplaceKeywordRandomQA(ITReplaceKeywordRandom):
+    """
+    Replace keyword with random for Question Answering task.
+    """
+
     def input_transformation(self, input: list):
         keywords = self.get_keywords(input[1]) # keywords from question
-        random_words_c = self.get_random_words(len(keywords))
-        random_words_q = self.get_random_words(len(keywords))
-        output_c = self.replace_words(input[0], keywords, random_words_c)
-        output_q = self.replace_words(input[1], keywords, random_words_q)
+        random_words = self.get_random_words(len(keywords)) # Fix keyword in context and question not the same
+        output_c = self.replace_words(input[0], keywords, random_words)
+        output_q = self.replace_words(input[1], keywords, random_words)
         return [[output_c, input[1]], [input[0], output_q], [output_c, output_q]] # all combinations
 
 class ITReplaceKeywordRandomRE(ReplaceKeywordDifferenceRE, ITReplaceKeywordRandom):
@@ -1404,12 +1361,16 @@ class ITReplaceKeywordRandomRE(ReplaceKeywordDifferenceRE, ITReplaceKeywordRando
 
 
 # 34 - REMOVE
-class ITRemoveKeyword(SingleInputTransformer, GPTKeywordBase):
-    def remove_keywords(self, input_val, keywords):
-        # return self.remove_keywords_manual(input_val, keywords)
-        return self.remove_keywords_gpt(input_val, keywords)
+class ITRemoveKeyword(SingleInputTransformer, BERTKeywordBase): #GPTKeywordBase):
+    '''
+    Remove keyword.
+    '''
+
+    def remove_keywords(self, input_val, keywords) -> str:
+        return self.remove_keywords_manual(input_val, keywords)
+        # return self.remove_keywords_gpt(input_val, keywords)
     
-    def remove_keywords_manual(self, input_val, keywords):
+    def remove_keywords_manual(self, input_val, keywords) -> str:
         new_text = input_val
         for keyword in keywords:
             new_text = re.sub(r'\b' + keyword + r'\b', '', new_text, flags=re.IGNORECASE)
@@ -1427,49 +1388,20 @@ class ITRemoveKeyword(SingleInputTransformer, GPTKeywordBase):
         prompt_template, examples = self.get_gpt_prompt()
         return self.run_gpt([input_val, '\n'.join(keywords)], prompt_template, examples)
 
-    def get_and_remove_keywords(self, input):
+    def get_and_remove_keywords(self, input) -> str:
         keywords = self.get_keywords(input)
         return self.remove_keywords(input, keywords)
 
-    def input_transformation(self, input: list):
+    def input_transformation(self, input: list) -> str:
         return self.transform_input(input, self.get_and_remove_keywords)
 
-# MR-51
-class ITParaphrasing(SingleInputTransformer):
-    """
-    MR-51: Offline paraphrase transformer using context-preserving WordNet synonym substitution.
-    Guards Named Entities, Proper Nouns, and uppercase acronyms to preserve ground truth.
-    """
-    def __init__(self, transform_indices=[[0]], aug_p=0.2, nlp=None):
-        super().__init__(transform_indices)
-        self.nlp = nlp if nlp else spacy.load("en_core_web_sm")
-        self.aug = naw.SynonymAug(aug_src="wordnet", aug_p=aug_p)
-
-    def paraphrase_transform(self, input_val: str) -> str:
-        if not input_val.strip():
-            return input_val
-
-        doc = self.nlp(input_val.strip())
-        
-        # Protect entities, acronyms, and numbers
-        protected_words = set()
-        for ent in doc.ents:
-            for token in ent:
-                protected_words.add(token.text)
-        for token in doc:
-            if token.like_num or (token.text.isupper() and len(token.text) > 1):
-                protected_words.add(token.text)
-
-        # Configure stopwords so nlpaug skips critical keywords
-        self.aug.stopwords = list(protected_words)
-        
-        augmented = self.aug.augment(input_val)
-        return augmented[0] if isinstance(augmented, list) else augmented
-
-    def input_transformation(self, input: list):
-        return self.transform_input(input, self.paraphrase_transform)
-
 class ITRemoveKeywordSentence(ITRemoveKeyword):
+    '''
+    Remove keyword in sentence?
+    
+    <Didn't try yet>
+    '''
+
     def remove_keywords_gpt(self, input_val, keywords):
         prompt_template, examples = self.get_gpt_prompt()
 
@@ -1480,6 +1412,10 @@ class ITRemoveKeywordSentence(ITRemoveKeyword):
         return ' '.join(output)
     
 class ITRemoveKeywordQA(ITRemoveKeyword):
+    '''
+    Remove keyword for Question Answering task.
+    '''
+
     def input_transformation(self, input: list):
         keywords = self.get_keywords(input[1]) # keywords from question
         output_c = self.remove_keywords(input[0], keywords)
@@ -1490,6 +1426,10 @@ class ITRemoveKeywordQASentence(ITRemoveKeywordQA, ITRemoveKeywordSentence):
     pass
 
 class ITRemoveKeywordRE(ReplaceKeywordDifferenceRE, ITRemoveKeyword):
+    '''
+    Remove keyword for Relation Extraction task.
+    '''
+
     def input_transformation(self, input: list):
         keywords = self.get_keywords(input[0], input[1], input[2])
         output = self.remove_keywords(input[0], keywords)
@@ -1498,223 +1438,98 @@ class ITRemoveKeywordRE(ReplaceKeywordDifferenceRE, ITRemoveKeyword):
 class ITRemoveKeywordRESentence(ITRemoveKeywordRE, ITRemoveKeywordSentence):
     pass
 
-# MR-136
-class ITPassiveActiveVoice(SingleInputTransformer):
-    """
-    MR-136: Active/Passive Voice alternation without an LLM.
-    Uses SpaCy dependency parsing to deterministically convert active sentences 
-    to passive voice, and vice-versa, preserving semantic equivalence.
-    """
-    def __init__(self, transform_indices=[[0]], nlp=None):
-        super().__init__(transform_indices)
-        self.nlp = nlp if nlp else spacy.load("en_core_web_sm")
+# 51 - MarianMT
+class ITParaphraseMarian(SingleInputTransformer):
+    def __init__(
+        self,
+        src_lang: str = "en",
+        pivot_lang: str = "de",
+        transform_indices=[[0], [1], [0, 1]],
+        **kwargs
+    ):
+        super().__init__(transform_indices=transform_indices, **kwargs)
+        fwd_name = f"Helsinki-NLP/opus-mt-{src_lang}-{pivot_lang}"
+        bwd_name = f"Helsinki-NLP/opus-mt-{pivot_lang}-{src_lang}"
+        
+        self.fwd_tok = MarianTokenizer.from_pretrained(fwd_name)
+        self.fwd_mod = MarianMTModel.from_pretrained(fwd_name).to(DEVICE)
+        self.bwd_tok = MarianTokenizer.from_pretrained(bwd_name)
+        self.bwd_mod = MarianMTModel.from_pretrained(bwd_name).to(DEVICE)
 
-    def _convert_passive_to_active(self, doc) -> str:
-        agent_phrase = None
-        subjpass = None
-        root_verb = None
-        auxpass = None
+        def paraphrase_text(self, text: str) -> str:
+            sentences = sent_tokenize(text)
+            if not sentences:
+                return text
 
-        for token in doc:
-            if token.dep_ == "nsubjpass":
-                subjpass = token
-            elif token.dep_ == "auxpass":
-                auxpass = token
-            elif token.pos_ == "VERB" and token.dep_ == "ROOT":
-                root_verb = token
-            elif token.dep_ == "agent":
-                # Find the object of preposition 'by'
-                for child in token.children:
-                    if child.dep_ == "pobj":
-                        agent_phrase = "".join([w.text_with_ws for w in child.subtree]).strip()
+            # Forward translation (e.g., EN -> DE)
+            inputs_fwd = self.fwd_tok(
+                    sentences, return_tensors="pt", padding=True, truncation=True, max_length=512).to(DEVICE)
+            with tourch.no_grad():
+                translated_fwd = self.fwd_mod.generate(**inputs_fwd, max_new_tokens=256)
+            pivot_texts = self.fwd_tok.batch_decode(translated_fwd, skip_special_tokens=True)
 
-        if agent_phrase and subjpass and root_verb:
-            # Subject subtree
-            subj_text = "".join([w.text_with_ws for w in subjpass.subtree]).strip()
-            
-            # Simple past / active verb resolution
-            active_verb = root_verb.lemma_
-            if auxpass and auxpass.text.lower() in {"was", "were", "had", "been"}:
-                # Basic regular past inflection heuristic fallback
-                active_verb = root_verb.lemma_ + ("d" if root_verb.lemma_.endswith("e") else "ed")
-                if root_verb.text.lower() not in {"discovered", "created", "eaten"}:
-                    active_verb = root_verb.text
+            # Backward translation (e.g, DE -> EN)
+            inputs_bwd = self.bwd_tok(
+                    pivot_texts, return_tensors="pt", padding=True, truncation=True, max_length=512).to(DEVICE)
+            with torch.no_grad():
+                translated_bwd = self.bwd_mod.generate(**inputs_bwd, max_new_tokens=256)
+            paraphrased_sentences = self.bwd_tok.batch_decode(translated_bwd, skip_special_tokens=True)
 
-            punct = doc[-1].text if doc[-1].is_punct else ""
-            return f"{agent_phrase.capitalize()} {active_verb} {subj_text.lower()}{punct}"
+            return " ".join(paraphrased_sentences)
 
-        return doc.text
+        def input_transformation(self, input: list) -> list:
+            return self.transform_input(input, self.paraphrase_text)
 
-    def _convert_active_to_passive(self, doc) -> str:
-        subj = None
-        dobj = None
-        root_verb = None
+# 51 - QCPG (Quality Controlled Praphrase Generation)
+class ITParaphraseQCPG(SingleInputTransformer):
+    def __init__(
+            self,
+            model_name: str = "ibm/qcpg-sentences",
+            lexical: float = 0.30,
+            syntactic: float = 0.50,
+            semantic: float = 0.85,
+            transform_indices=[[0], [1], [0, 1]],
+            **kwargs
+    ):
+        super().__init__(transform_indices=transform+indices, **kwargs)
+        self.lexical = lexical
+        self.syntactic = syntactic
+        self.semantic = semantic
 
-        for token in doc:
-            if token.dep_ == "nsubj":
-                subj = token
-            elif token.dep_ == "dobj":
-                dobj = token
-            elif token.pos_ == "VERB" and token.dep_ == "ROOT":
-                root_verb = token
+        self.tokenizer = AutoTokenizer.from_pretrained(model_name)
+        self.model = AutoModelForSeq2SeqLM.from_pretrained(model_name).to(DEVICE)
 
-        if subj and dobj and root_verb:
-            subj_text = "".join([w.text_with_ws for w in subj.subtree]).strip()
-            dobj_text = "".join([w.text_with_ws for w in dobj.subtree]).strip()
-            
-            # Auxiliary verb selection based on tense and number
-            is_past = root_verb.tag_ in {"VBD", "VBN"}
-            is_plural = dobj.tag_ in {"NNS", "NNPS"}
-            
-            if is_past:
-                aux = "were" if is_plural else "was"
-            else:
-                aux = "are" if is_plural else "is"
+    def paraphrase_text(self, text: str) -> str:
+        sentences = sent_tokenize(text)
+        if not sentences:
+            return text
 
-            # Past participle
-            verb_participle = root_verb.text if root_verb.tag_ == "VBN" else (
-                root_verb.lemma_ + ("d" if root_verb.lemma_.endswith("e") else "ed")
+        inputs = self.tokenizer(
+                prompts, return_tensors="pt", padding=True, truncation=True, max_length=512).to(DEVICE)
+        with torch.no_grad():
+            outputs = self.model.generate(
+                **inputs,
+                max_new_tokens=256,
+                num_beams=4,
+                early_stopping=True
             )
-            if root_verb.lemma_ == "eat":
-                verb_participle = "eaten"
+        paraphrased_sentences = self.tokenizer.batch_decode(outputs, skip_special_tokens=True)
 
-            punct = doc[-1].text if doc[-1].is_punct else ""
-            return f"{dobj_text.capitalize()} {aux} {verb_participle} by {subj_text.lower()}{punct}"
+        return " ".join(paraphrased_sentences)
 
-        return doc.text
-
-    def voice_transform(self, input_val: str) -> str:
-        if not input_val.strip():
-            return input_val
-
-        doc = self.nlp(input_val.strip())
-        is_passive = any(tok.dep_ == "auxpass" or tok.dep_ == "nsubjpass" for tok in doc)
-
-        if is_passive:
-            return self._convert_passive_to_active(doc)
-        return self._convert_active_to_passive(doc)
-
-    def input_transformation(self, input: list):
-        return self.transform_input(input, self.voice_transform)
-
-# MR-149
-class ITSingularPlural(SingleInputTransformer):
-    """
-    MR-149: Singular <-> Plural alternation without an LLM.
-    Uses SpaCy POS and morphology tagging to toggle noun numbers
-    and balance subject-verb agreement while preserving named entities.
-    """
-    def __init__(self, transform_indices=[[0]], nlp=None):
-        super().__init__(transform_indices)
-        self.nlp = nlp if nlp else spacy.load("en_core_web_sm")
-
-    def _inflect_noun(self, token) -> str:
-        """
-        Converts singular noun to plural, and plural noun to singular.
-        """
-        lemma = token.lemma_.lower()
-        word = token.text
-
-        # Plural -> Singular
-        if token.tag_ in {"NNS", "NNPS"}:
-            if word.isupper():
-                return lemma.upper()
-            if word.istitle():
-                return lemma.capitalize()
-            return lemma
-
-        # Singular -> Plural
-        if token.tag_ in {"NN", "NNP"}:
-            # Common irregular plurals
-            irregulars = {
-                "cabbage": "cabbages",
-                "child": "children",
-                "person": "people",
-                "man": "men",
-                "woman": "women",
-                "tooth": "teeth",
-                "foot": "feet",
-                "mouse": "mice",
-                "datum": "data",
-            }
-            if lemma in irregulars:
-                plural = irregulars[lemma]
-            elif word.endswith(("s", "x", "z", "ch", "sh")):
-                plural = word + "es"
-            elif word.endswith("y") and len(word) > 1 and word[-2] not in "aeiouAEIOU":
-                plural = word[:-1] + "ies"
-            else:
-                plural = word + "s"
-
-            if word.isupper():
-                return plural.upper()
-            if word.istitle():
-                return plural.capitalize()
-            return plural
-
-        return word
-
-    def number_transform(self, input_val: str) -> str:
-        if not input_val.strip():
-            return input_val
-
-        doc = self.nlp(input_val.strip())
-        output_tokens = []
-        skip_next = False
-
-        # Gather tokens to avoid mutating Named Entities, Acronyms, or Numbers
-        protected_indices = set()
-        for ent in doc.ents:
-            for idx in range(ent.start, ent.end):
-                protected_indices.add(idx)
-
-        for i, token in enumerate(doc):
-            if skip_next:
-                skip_next = False
-                continue
-
-            # 1. Skip protected tokens (Named Entities, all-caps acronyms > 1 char, numbers)
-            if i in protected_indices or token.like_num or (token.text.isupper() and len(token.text) > 1):
-                output_tokens.append(token.text_with_ws)
-                continue
-
-            # 2. Handle Indefinite Determiners preceding Singular Nouns ("a cabbage" -> "cabbages")
-            if token.lower_ in {"a", "an"} and i + 1 < len(doc) and doc[i + 1].tag_ == "NN":
-                # Drop "a/an" when the following noun becomes plural
-                continue
-
-            # 3. Toggle Noun Number (NN <-> NNS)
-            if token.pos_ == "NOUN" and token.tag_ in {"NN", "NNS"}:
-                new_noun = self._inflect_noun(token)
-                output_tokens.append(new_noun + token.whitespace_)
-                continue
-
-            # 4. Synchronize Auxiliary/Be-Verb agreement
-            lower_txt = token.text.lower()
-            verb_map = {
-                "is": "are", "are": "is",
-                "was": "were", "were": "was",
-                "has": "have", "have": "has"
-            }
-            if lower_txt in verb_map and token.pos_ in {"AUX", "VERB"}:
-                mapped_verb = verb_map[lower_txt]
-                if token.text.istitle():
-                    mapped_verb = mapped_verb.capitalize()
-                output_tokens.append(mapped_verb + token.whitespace_)
-                continue
-
-            output_tokens.append(token.text_with_ws)
-
-        return "".join(output_tokens)
-
-    def input_transformation(self, input: list):
-        return self.transform_input(input, self.number_transform)
+    def input_transformation(self, input: list) -> list:
+        return self.transform_input(input, self.paraphrase_text)
 
 # 152 - NEGATE
 class ITNegateSpacy(SingleInputTransformer, ITBase):
+    '''
+    Negate transformation using Spacy.
+
+    <Not work as expected>
+    '''
+
     def get_negated(self, input: list) -> str | None:
         output = [self.negate_sentence(i) for i in input]
-        print("BEFORE:", output)
         return "".join(output)
 
     def negate_sentence(self, text: str) -> str:
@@ -1776,80 +1591,6 @@ class ITNegateSpacy(SingleInputTransformer, ITBase):
                 return "".join(tokens)
         return text
 
-import spacy
-
-# MR-155
-class ITTenseChange(SingleInputTransformer):
-    """
-    MR-155: Tense change transformation without an LLM.
-    Uses SpaCy POS tagging and verb morphology to toggle past and present tenses
-    while maintaining Named Entities and acronym integrity.
-    """
-    def __init__(self, transform_indices=[[0]], nlp=None):
-        super().__init__(transform_indices)
-        self.nlp = nlp if nlp else spacy.load("en_core_web_sm")
-
-    def _shift_verb_tense(self, token) -> str:
-        tag = token.tag_
-        lemma = token.lemma_.lower()
-        word = token.text
-
-        # Auxiliary mappings
-        aux_to_past = {"is": "was", "are": "were", "am": "was", "has": "had", "have": "had", "do": "did", "does": "did", "will": "would", "can": "could"}
-        aux_to_pres = {"was": "is", "were": "are", "had": "has", "did": "does", "would": "will", "could": "can"}
-
-        # Irregular lexical verbs
-        irregulars_past = {"eat": "ate", "see": "saw", "go": "went", "take": "took", "find": "found", "make": "made", "get": "got", "know": "knew"}
-        irregulars_pres = {v: k for k, v in irregulars_past.items()}
-
-        # 1. Past -> Present
-        if tag == "VBD":
-            if word.lower() in aux_to_pres:
-                res = aux_to_pres[word.lower()]
-            elif word.lower() in irregulars_pres:
-                res = irregulars_pres[word.lower()]
-            else:
-                res = lemma
-            return res.capitalize() if word.istitle() else res
-
-        # 2. Present -> Past
-        if tag in {"VBP", "VBZ"}:
-            if word.lower() in aux_to_past:
-                res = aux_to_past[word.lower()]
-            elif lemma in irregulars_past:
-                res = irregulars_past[lemma]
-            else:
-                res = lemma + ("d" if lemma.endswith("e") else "ed")
-            return res.capitalize() if word.istitle() else res
-
-        return word
-
-    def tense_transform(self, input_val: str) -> str:
-        if not input_val.strip():
-            return input_val
-
-        doc = self.nlp(input_val.strip())
-        output_tokens = []
-
-        # Avoid modifying verbs inside Named Entities
-        ent_indices = {i for ent in doc.ents for i in range(ent.start, ent.end)}
-
-        for i, token in enumerate(doc):
-            if i in ent_indices or token.text.isupper() and len(token.text) > 1:
-                output_tokens.append(token.text_with_ws)
-                continue
-
-            if token.pos_ in {"VERB", "AUX"} and token.tag_ in {"VBD", "VBP", "VBZ"}:
-                new_verb = self._shift_verb_tense(token)
-                output_tokens.append(new_verb + token.whitespace_)
-            else:
-                output_tokens.append(token.text_with_ws)
-
-        return "".join(output_tokens)
-
-    def input_transformation(self, input: list):
-        return self.transform_input(input, self.tense_transform)
-
 class ITNegate(GPTRunner, SingleInputTransformer, ITBase):
     def get_prompt(self):
         prompt_template = "Negate the following text with minimal change:\n\"{INPUT_0}\"\nOnly output the changed text, nothing else."
@@ -1866,8 +1607,8 @@ class ITNegate(GPTRunner, SingleInputTransformer, ITBase):
     def input_transformation(self, input: list):
         return self.transform_input(input, self.get_negated)
 
-class ITNegateQA(ITNegateSpacy):
-    """ # Use LLM
+class ITNegateQA(ITNegate):
+    # Use LLM
     def get_negated_context(self, input: list):
         prompt_template = "Given this question:\n\"{INPUT_1}\"\n\nNegate the following text with minimal change such that the information relavent to the question is the opposite:\n\"{INPUT_0}\"\nOnly output the changed text, nothing else."
         examples = [
@@ -1875,15 +1616,19 @@ class ITNegateQA(ITNegateSpacy):
             [["She went to the shops, ate a cabbage, and returned home with a basketball.", "What did she eat?"], "She went to the shops, didn't eat a cabbage, and returned home with a basketball."]
         ]
         return self.run_gpt(input, prompt_template, examples)
-    """
     
     def input_transformation(self, input: list):
         # input: [context, question]
-        negated_context = self.get_negated(input) # self.get_negated_context(input) # Use llm
+        negated_context = self.get_negated_context(input) # Use llm
         negated_question = self.get_negated([input[1]])
         return [[negated_context, input[1]], [input[0], negated_question]]
 
 class ITNegateRE(ITNegate):
+    """
+    Negatation transform for Relation Extraction.
+    <Use LLM>
+    """
+
     def get_negated_re(self, input: list):
         prompt_template = "Negate the following text with minimal change such that the relationship from \"{INPUT_1}\" to \"{INPUT_2}\" is the opposite:\n\"{INPUT_0}\"\nNegate the text so that the relationship from \"{INPUT_1}\" to \"{INPUT_2}\" is the opposite.\nOnly output the changed text, nothing else."
         examples = [
