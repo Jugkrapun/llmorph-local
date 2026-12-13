@@ -193,7 +193,7 @@ class SingleInputTransformer(ITBase):
     """
 
     def __init__(self, transform_indices=[[0]], **kwargs):
-        super().__init__(**kwargs) # consume only what it use, for custom replace_perc
+        super().__init__(transform_indices=transform_indices, **kwargs) # preserve transform_indices if passed
 
 # MR-49
 class ITNone(FuncIT):
@@ -788,6 +788,10 @@ class ParaphraseMarian(CleanText, GPTRunner, ITBase):
     :param list(list) transform_indices: Indices of input list to transform
     """
 
+    @staticmethod
+    def get_keyword_base():
+        return "marian"
+
     def __init__(
         self,
         src_lang: str = "en",
@@ -842,6 +846,10 @@ class ParaphraseQCPG(CleanText, GPTRunner, ITBase):
     :param list(list) transform_indices: Indices of input list to transform
     """
 
+    @staticmethod
+    def get_keyword_base():
+        return "qcpg"
+
     def __init__(
         self,
         model_name: str = "ibm/qcpg-sentences",
@@ -895,7 +903,7 @@ class ReplaceKeyword(ParaphraseMarian):
     """
 
     def replace_words(self, text: str, words_from: list[str], words_to: list[str]) -> str:
-        if self.get_keyword_base == "gpt":
+        if self.get_keyword_base() == "gpt":
             return self.replace_words_gpt(text, words_from, words_to)
         else:
             return self.replace_words_manual(text, words_from, words_to) # Use manual instead!
@@ -1154,24 +1162,6 @@ class ITReplaceKeywordSynonym(SingleInputTransformer, ReplaceKeyword):
     def input_transformation(self, input: list) -> list:
         return self.transform_input(input, self.replace_synonym)
 
-# class ITReplaceKeywordSynonymNlpaug(SingleInputTransformer, ReplaceKeyword):
-#     def get_synonym(self, input):
-#         nlpaug = ITNlpaug(augment_type="synonym") # init augmenter
-#         new_word = nlpaug.nlp_transform(input) # use ITNlpaug Antonmy feature.
-#         print("new_word:", new_word)
-#         cleaned_new_word = self.clean_text(new_word)
-#         return cleaned_new_word
-#
-#     def replace_synonym(self, input):
-#         keywords = self.get_keywords(input)
-#         synonym_words = [self.get_synonym(keyword) for keyword in keywords]
-#
-#         return self.replace_words(input, keywords, synonym_words)
-#
-#     def input_transformation(self, input: list):
-#         return self.transform_input(input, self.replace_synonym)
-
-
 
 class ReplaceKeywordDifferenceRE(ReplaceKeyword):
     """
@@ -1250,7 +1240,7 @@ class ITReplaceKeywordAntonym(SingleInputTransformer, ReplaceKeyword):
             case "nlpaug":
                 print("Using nlpaug")
                 keywords = self.get_keywords(input)
-                antonmy_words = [self.get_antonym_nlpaug(keywords) for keyword in keywords]
+                antonym_words = [self.get_antonym_nlpaug(keyword) for keyword in keywords]
             case "spacy":
                 print("Using spacy")
                 keywords = self.get_keywords(input)
@@ -1288,7 +1278,7 @@ class ITReplaceKeywordAntonymQA(ITReplaceKeywordAntonym):
             case "nlpaug":
                 print("Using nlpaug")
                 keywords = self.get_keywords(input[1])
-                antonmy_words = [self.get_antonym_nlpaug(keywords) for keyword in keywords]
+                antonym_words = [self.get_antonym_nlpaug(keyword) for keyword in keywords]
             case "spacy":
                 print("Using spacy")
                 keywords = self.get_keywords(input[1])
@@ -1438,87 +1428,13 @@ class ITRemoveKeywordRE(ReplaceKeywordDifferenceRE, ITRemoveKeyword):
 class ITRemoveKeywordRESentence(ITRemoveKeywordRE, ITRemoveKeywordSentence):
     pass
 
-# 51 - MarianMT
-class ITParaphraseMarian(SingleInputTransformer):
-    def __init__(
-        self,
-        src_lang: str = "en",
-        pivot_lang: str = "de",
-        transform_indices=[[0], [1], [0, 1]],
-        **kwargs
-    ):
-        super().__init__(transform_indices=transform_indices, **kwargs)
-        fwd_name = f"Helsinki-NLP/opus-mt-{src_lang}-{pivot_lang}"
-        bwd_name = f"Helsinki-NLP/opus-mt-{pivot_lang}-{src_lang}"
-        
-        self.fwd_tok = MarianTokenizer.from_pretrained(fwd_name)
-        self.fwd_mod = MarianMTModel.from_pretrained(fwd_name).to(DEVICE)
-        self.bwd_tok = MarianTokenizer.from_pretrained(bwd_name)
-        self.bwd_mod = MarianMTModel.from_pretrained(bwd_name).to(DEVICE)
-
-        def paraphrase_text(self, text: str) -> str:
-            sentences = sent_tokenize(text)
-            if not sentences:
-                return text
-
-            # Forward translation (e.g., EN -> DE)
-            inputs_fwd = self.fwd_tok(
-                    sentences, return_tensors="pt", padding=True, truncation=True, max_length=512).to(DEVICE)
-            with tourch.no_grad():
-                translated_fwd = self.fwd_mod.generate(**inputs_fwd, max_new_tokens=256)
-            pivot_texts = self.fwd_tok.batch_decode(translated_fwd, skip_special_tokens=True)
-
-            # Backward translation (e.g, DE -> EN)
-            inputs_bwd = self.bwd_tok(
-                    pivot_texts, return_tensors="pt", padding=True, truncation=True, max_length=512).to(DEVICE)
-            with torch.no_grad():
-                translated_bwd = self.bwd_mod.generate(**inputs_bwd, max_new_tokens=256)
-            paraphrased_sentences = self.bwd_tok.batch_decode(translated_bwd, skip_special_tokens=True)
-
-            return " ".join(paraphrased_sentences)
-
-        def input_transformation(self, input: list) -> list:
-            return self.transform_input(input, self.paraphrase_text)
-
-# 51 - QCPG (Quality Controlled Praphrase Generation)
-class ITParaphraseQCPG(SingleInputTransformer):
-    def __init__(
-            self,
-            model_name: str = "ibm/qcpg-sentences",
-            lexical: float = 0.30,
-            syntactic: float = 0.50,
-            semantic: float = 0.85,
-            transform_indices=[[0], [1], [0, 1]],
-            **kwargs
-    ):
-        super().__init__(transform_indices=transform+indices, **kwargs)
-        self.lexical = lexical
-        self.syntactic = syntactic
-        self.semantic = semantic
-
-        self.tokenizer = AutoTokenizer.from_pretrained(model_name)
-        self.model = AutoModelForSeq2SeqLM.from_pretrained(model_name).to(DEVICE)
-
-    def paraphrase_text(self, text: str) -> str:
-        sentences = sent_tokenize(text)
-        if not sentences:
-            return text
-
-        inputs = self.tokenizer(
-                prompts, return_tensors="pt", padding=True, truncation=True, max_length=512).to(DEVICE)
-        with torch.no_grad():
-            outputs = self.model.generate(
-                **inputs,
-                max_new_tokens=256,
-                num_beams=4,
-                early_stopping=True
-            )
-        paraphrased_sentences = self.tokenizer.batch_decode(outputs, skip_special_tokens=True)
-
-        return " ".join(paraphrased_sentences)
-
-    def input_transformation(self, input: list) -> list:
-        return self.transform_input(input, self.paraphrase_text)
+# 51 - PARAPHRASING
+# Inheritant option: ParaphraseMarian(default), ParaphraseQCPG
+class ITParaphrase(SingleInputTransformer, ParaphraseMarian):
+    """
+    Paraphrase transformation using Back-Translation (MarianMT) or QCPG.
+    """
+    pass
 
 # 152 - NEGATE
 class ITNegateSpacy(SingleInputTransformer, ITBase):
@@ -1635,6 +1551,4 @@ class ITNegateRE(ITNegate):
             [["The leader of Norway was Jonas Gahr Store, son of a wealthy ship broker.", "Jonas", "Norway"], "The leader of Norway wasn't Jonas Gahr Store, son of a wealthy ship broker."],
             [["She went to the shops, ate a cabbage, and returned home with a basketball.", "she", "cabbage"], "She went to the shops, didn't eat a cabbage, and returned home with a basketball."]
         ]
-        return self.run_gpt(input, prompt_template, examples)
-    
-    
+        return self.run_gpt(input, prompt_template, examples)  
