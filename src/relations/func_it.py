@@ -22,6 +22,7 @@ from sentence_transformers import SentenceTransformer
 from sentence_transformers.util import cos_sim
 import torch
 from transformers import MarianMTModel, MarianTokenizer, AutoTokenizer, AutoModelForSeq2SeqLM
+import lemminflect
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -895,7 +896,294 @@ class ParaphraseQCPG(CleanText, GPTRunner, ITBase):
     def input_transformation(self, input: list) -> list:
         return self.transform_input(input, self.paraphrase_text)
 
-   
+
+# 136 - ACTIVE / PASSIVE VOICE
+
+# Method 1: Pure spaCy (Rule-based inflection without LemmInflect)
+class ActivePassiveSpacy(CleanText, GPTRunner, ITBase):
+    """
+    Deterministic Active <-> Passive voice transformation using pure spaCy and heuristic suffix rules (without LemmInflect).
+    """
+
+    SUBJ_TO_OBJ = {
+        "i": "me", "we": "us", "you": "you",
+        "he": "him", "she": "her", "it": "it", "they": "them"
+    }
+    OBJ_TO_SUBJ = {
+        "me": "I", "us": "we", "you": "you",
+        "him": "he", "her": "she", "it": "it", "them": "they"
+    }
+
+    @staticmethod
+    def get_keyword_base():
+        return "spacy_only"
+
+    def __init__(self, transform_indices=[[0], [1], [0, 1]], **kwargs):
+        super().__init__(transform_indices=transform_indices, **kwargs)
+
+    def _get_subtree_text(self, token) -> str:
+        tokens = sorted(list(token.subtree), key=lambda t: t.i)
+        return "".join(t.text_with_ws for t in tokens).strip()
+
+    def _to_object_pronoun(self, phrase: str) -> str:
+        return self.SUBJ_TO_OBJ.get(phrase.lower(), phrase)
+
+    def _to_subject_pronoun(self, phrase: str) -> str:
+        return self.OBJ_TO_SUBJ.get(phrase.lower(), phrase)
+
+    def _is_plural(self, noun_token) -> bool:
+        if noun_token.tag_ in ("NNS", "NNPS"):
+            return True
+        if noun_token.lower_ in ("we", "you", "they", "these", "those"):
+            return True
+        if any(child.dep_ == "conj" for child in noun_token.children):
+            return True
+        return False
+
+    def _heuristic_inflect(self, lemma: str, target_tag: str) -> str:
+        """Basic rule-based morphological inflection without external lexicon libraries."""
+        low = lemma.lower()
+        if target_tag in ("VBD", "VBN"):
+            if low.endswith("e"):
+                return lemma + "d"
+            if len(low) > 1 and low.endswith("y") and low[-2] not in "aeiou":
+                return lemma[:-1] + "ied"
+            return lemma + "ed"
+        elif target_tag == "VBZ":
+            if low.endswith(("s", "sh", "ch", "x", "z", "o")):
+                return lemma + "es"
+            if len(low) > 1 and low.endswith("y") and low[-2] not in "aeiou":
+                return lemma[:-1] + "ies"
+            return lemma + "s"
+        return lemma  # VBP / VB
+
+    def _build_be_verb(self, verb_token, aux_tokens: list, is_plural: bool) -> str:
+        modals = [a.text for a in aux_tokens if a.tag_ == "MD"]
+        has_have = any(a.lemma_ == "have" for a in aux_tokens)
+        has_be_prog = any(a.lemma_ == "be" for a in aux_tokens) and verb_token.tag_ == "VBG"
+
+        if modals:
+            return f"{modals[0]} have been" if has_have else f"{modals[0]} be"
+
+        if has_have:
+            have_tok = next(a for a in aux_tokens if a.lemma_ == "have")
+            if have_tok.tag_ == "VBD":
+                return "had been"
+            return "have been" if is_plural else "has been"
+
+        tense_tag = aux_tokens[0].tag_ if aux_tokens else verb_token.tag_
+
+        if has_be_prog:
+            be_str = "were" if tense_tag == "VBD" else ("are" if is_plural else "is")
+            return f"{be_str} being"
+
+        if tense_tag == "VBD":
+            return "were" if is_plural else "was"
+        return "are" if is_plural else "is"
+
+    def _active_to_passive(self, sent) -> str | None:
+        root = sent.root
+        if root.pos_ != "VERB":
+            return None
+
+        subj = next((c for c in root.children if c.dep_ == "nsubj"), None)
+        dobj = next((c for c in root.children if c.dep_ == "dobj"), None)
+        if not subj or not dobj:
+            return None
+
+        auxs = sorted([c for c in root.children if c.dep_ == "aux"], key=lambda t: t.i)
+        if any(a.lemma_ == "do" for a in auxs):
+            return None
+
+        # Inflect main verb to past participle (VBN) using heuristic rules
+        vbn = self._heuristic_inflect(root.lemma_, "VBN")
+
+        new_subj = self._to_subject_pronoun(self._get_subtree_text(dobj))
+        new_subj = new_subj[0].upper() + new_subj[1:] if new_subj else new_subj
+
+        old_subj = self._to_object_pronoun(self._get_subtree_text(subj))
+        if subj.pos_ != "PROPN" and old_subj.lower() != "i":
+            old_subj = old_subj[0].lower() + old_subj[1:]
+
+        be_phrase = self._build_be_verb(root, auxs, self._is_plural(dobj))
+
+        excluded_ids = set(t.i for t in subj.subtree) | set(t.i for t in dobj.subtree) | {root.i} | {a.i for a in auxs}
+        modifiers = [t.text for t in sent if t.i not in excluded_ids and not t.is_punct]
+        punct = sent[-1].text if sent[-1].is_punct else "."
+
+        parts = [new_subj, be_phrase, vbn, f"by {old_subj}"] + modifiers
+        return " ".join(parts).strip() + punct
+
+    def _passive_to_active(self, sent) -> str | None:
+        root = sent.root
+        if root.pos_ != "VERB":
+            return None
+
+        nsubjpass = next((c for c in root.children if c.dep_ == "nsubjpass"), None)
+        auxpass = next((c for c in root.children if c.dep_ == "auxpass"), None)
+        if not nsubjpass or not auxpass:
+            return None
+
+        agent = next((c for c in root.children if c.dep_ == "agent"), None)
+        pobj = next((c for c in agent.children if c.dep_ == "pobj"), None) if agent else None
+
+        if pobj:
+            new_subj = self._to_subject_pronoun(self._get_subtree_text(pobj))
+            new_subj_is_plural = self._is_plural(pobj)
+        else:
+            new_subj = "They"
+            new_subj_is_plural = True
+
+        new_subj = new_subj[0].upper() + new_subj[1:]
+
+        new_obj = self._to_object_pronoun(self._get_subtree_text(nsubjpass))
+        if nsubjpass.pos_ != "PROPN" and new_obj.lower() != "i":
+            new_obj = new_obj[0].lower() + new_obj[1:]
+
+        other_auxs = sorted([c for c in root.children if c.dep_ == "aux"], key=lambda t: t.i)
+        if any(a.tag_ == "MD" for a in other_auxs):
+            modal = next(a.text for a in other_auxs if a.tag_ == "MD")
+            inflected_verb = f"{modal} {root.lemma_}"
+        elif any(a.lemma_ == "have" for a in other_auxs):
+            have_tok = next(a for a in other_auxs if a.lemma_ == "have")
+            have_str = "had" if have_tok.tag_ == "VBD" else ("have" if new_subj_is_plural else "has")
+            inflected_verb = f"{have_str} {root.text}"
+        elif auxpass.tag_ == "VBD":
+            inflected_verb = self._heuristic_inflect(root.lemma_, "VBD")
+        else:
+            target_tag = "VBP" if new_subj_is_plural else "VBZ"
+            inflected_verb = self._heuristic_inflect(root.lemma_, target_tag)
+
+        excluded_ids = (
+            set(t.i for t in nsubjpass.subtree)
+            | (set(t.i for t in agent.subtree) if agent else set())
+            | {root.i, auxpass.i}
+            | {a.i for a in other_auxs}
+        )
+        modifiers = [t.text for t in sent if t.i not in excluded_ids and not t.is_punct]
+        punct = sent[-1].text if sent[-1].is_punct else "."
+
+        parts = [new_subj, inflected_verb, new_obj] + modifiers
+        return " ".join(parts).strip() + punct
+
+    def toggle_voice_text(self, text: str) -> str:
+        if not text or not text.strip():
+            return text
+
+        doc = nlp(text)
+        transformed_sents = []
+
+        for sent in doc.sents:
+            converted = self._passive_to_active(sent)
+            if converted is None:
+                converted = self._active_to_passive(sent)
+            transformed_sents.append(converted if converted else sent.text.strip())
+
+        return " ".join(transformed_sents)
+
+    def input_transformation(self, input: list) -> list:
+        return self.transform_input(input, self.toggle_voice_text)
+
+
+# Method 2: spaCy + LemmInflect (Accurate morphological inflection)
+class ActivePassiveSpacyLemmInflect(ActivePassiveSpacy):
+    """
+    Deterministic Active <-> Passive voice transformation using spaCy + LemmInflect for accurate morphological inflection.
+    """
+
+    @staticmethod
+    def get_keyword_base():
+        return "spacy_lemminflect"
+
+    def _active_to_passive(self, sent) -> str | None:
+        root = sent.root
+        if root.pos_ != "VERB":
+            return None
+
+        subj = next((c for c in root.children if c.dep_ == "nsubj"), None)
+        dobj = next((c for c in root.children if c.dep_ == "dobj"), None)
+        if not subj or not dobj:
+            return None
+
+        auxs = sorted([c for c in root.children if c.dep_ == "aux"], key=lambda t: t.i)
+        if any(a.lemma_ == "do" for a in auxs):
+            return None
+
+        # Inflect main verb to past participle (VBN) using LemmInflect
+        vbn = root._.inflect("VBN")
+        if not vbn:
+            return None
+
+        new_subj = self._to_subject_pronoun(self._get_subtree_text(dobj))
+        new_subj = new_subj[0].upper() + new_subj[1:] if new_subj else new_subj
+
+        old_subj = self._to_object_pronoun(self._get_subtree_text(subj))
+        if subj.pos_ != "PROPN" and old_subj.lower() != "i":
+            old_subj = old_subj[0].lower() + old_subj[1:]
+
+        be_phrase = self._build_be_verb(root, auxs, self._is_plural(dobj))
+
+        excluded_ids = set(t.i for t in subj.subtree) | set(t.i for t in dobj.subtree) | {root.i} | {a.i for a in auxs}
+        modifiers = [t.text for t in sent if t.i not in excluded_ids and not t.is_punct]
+        punct = sent[-1].text if sent[-1].is_punct else "."
+
+        parts = [new_subj, be_phrase, vbn, f"by {old_subj}"] + modifiers
+        return " ".join(parts).strip() + punct
+
+    def _passive_to_active(self, sent) -> str | None:
+        root = sent.root
+        if root.pos_ != "VERB":
+            return None
+
+        nsubjpass = next((c for c in root.children if c.dep_ == "nsubjpass"), None)
+        auxpass = next((c for c in root.children if c.dep_ == "auxpass"), None)
+        if not nsubjpass or not auxpass:
+            return None
+
+        agent = next((c for c in root.children if c.dep_ == "agent"), None)
+        pobj = next((c for c in agent.children if c.dep_ == "pobj"), None) if agent else None
+
+        if pobj:
+            new_subj = self._to_subject_pronoun(self._get_subtree_text(pobj))
+            new_subj_is_plural = self._is_plural(pobj)
+        else:
+            new_subj = "They"
+            new_subj_is_plural = True
+
+        new_subj = new_subj[0].upper() + new_subj[1:]
+
+        new_obj = self._to_object_pronoun(self._get_subtree_text(nsubjpass))
+        if nsubjpass.pos_ != "PROPN" and new_obj.lower() != "i":
+            new_obj = new_obj[0].lower() + new_obj[1:]
+
+        # Select target POS tag for LemmInflect to restore active verb form
+        other_auxs = sorted([c for c in root.children if c.dep_ == "aux"], key=lambda t: t.i)
+        if any(a.tag_ == "MD" for a in other_auxs):
+            modal = next(a.text for a in other_auxs if a.tag_ == "MD")
+            inflected_verb = f"{modal} {root.lemma_}"
+        elif any(a.lemma_ == "have" for a in other_auxs):
+            have_tok = next(a for a in other_auxs if a.lemma_ == "have")
+            have_str = "had" if have_tok.tag_ == "VBD" else ("have" if new_subj_is_plural else "has")
+            inflected_verb = f"{have_str} {root._.inflect('VBN') or root.text}"
+        elif auxpass.tag_ == "VBD":
+            inflected_verb = root._.inflect("VBD") or root.text
+        else:
+            target_tag = "VBP" if new_subj_is_plural else "VBZ"
+            inflected_verb = root._.inflect(target_tag) or root.lemma_
+
+        excluded_ids = (
+            set(t.i for t in nsubjpass.subtree)
+            | (set(t.i for t in agent.subtree) if agent else set())
+            | {root.i, auxpass.i}
+            | {a.i for a in other_auxs}
+        )
+        modifiers = [t.text for t in sent if t.i not in excluded_ids and not t.is_punct]
+        punct = sent[-1].text if sent[-1].is_punct else "."
+
+        parts = [new_subj, inflected_verb, new_obj] + modifiers
+        return " ".join(parts).strip() + punct
+
+
 # Inheritant option; GPTKeywordBase(default), BERTKeywordBase, NERKeywordBase, ParaphraseMarian, ParaphraseQCPG
 class ReplaceKeyword(ParaphraseMarian):
     """
@@ -1436,6 +1724,16 @@ class ITParaphrase(SingleInputTransformer, ParaphraseMarian):
     """
     pass
 
+
+# 136 - ACTIVE / PASSIVE VOICE
+# Inheritant option: ActivePassiveSpacy, ActivePassiveSpacyLemmInflect(default)
+class ITActivePassive(SingleInputTransformer, ActivePassiveSpacyLemmInflect):
+    """
+    Transform sentences between Active and Passive voice (MR 136).
+    """
+    pass
+
+
 # 152 - NEGATE
 class ITNegateSpacy(SingleInputTransformer, ITBase):
     '''
@@ -1551,4 +1849,4 @@ class ITNegateRE(ITNegate):
             [["The leader of Norway was Jonas Gahr Store, son of a wealthy ship broker.", "Jonas", "Norway"], "The leader of Norway wasn't Jonas Gahr Store, son of a wealthy ship broker."],
             [["She went to the shops, ate a cabbage, and returned home with a basketball.", "she", "cabbage"], "She went to the shops, didn't eat a cabbage, and returned home with a basketball."]
         ]
-        return self.run_gpt(input, prompt_template, examples)  
+        return self.run_gpt(input, prompt_template, examples)
